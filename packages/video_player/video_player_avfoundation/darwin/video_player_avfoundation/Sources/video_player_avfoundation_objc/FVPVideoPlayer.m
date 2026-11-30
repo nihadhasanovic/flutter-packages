@@ -17,6 +17,18 @@ static void *playbackLikelyToKeepUpContext = &playbackLikelyToKeepUpContext;
 static void *rateContext = &rateContext;
 static void *presentationSizeContext = &presentationSizeContext;
 
+/// Queue for reading AVPlayerItem.accessLog off the main thread.
+static dispatch_queue_t FVPAccessLogQueue(void) {
+  static dispatch_queue_t queue;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    queue = dispatch_queue_create(
+        "io.flutter.video_player.access_log",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+  });
+  return queue;
+}
+
 /// The key name for loading AVURLAsset variants property asynchronously.
 /// Note: Apple does not provide a constant for this key.
 /// AVURLAsset.variants is documented via Apple's current async-loading API docs:
@@ -350,9 +362,22 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
       ![self.eventListener respondsToSelector:@selector(videoPlayerDidChangeVideoSize:bitrate:)]) {
     return;
   }
-  double indicatedBitrate = item.accessLog.events.lastObject.indicatedBitrate;
-  int64_t bitrate = indicatedBitrate > 0 ? (int64_t)indicatedBitrate : 0;
-  [self.eventListener videoPlayerDidChangeVideoSize:size bitrate:bitrate];
+  // accessLog is a synchronous round trip to the media server. Sizes arrive while a feed swipe sets
+  // up the next players, when that server is busiest: on the main thread the read took 20-90 ms
+  // per call and stalled the swipe animation. Read it on a serial queue, which keeps the reports in
+  // order, and report from the main thread.
+  __weak typeof(self) weakSelf = self;
+  dispatch_async(FVPAccessLogQueue(), ^{
+    double indicatedBitrate = item.accessLog.events.lastObject.indicatedBitrate;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      typeof(self) strongSelf = weakSelf;
+      if (strongSelf == nil || strongSelf->_disposed || strongSelf.player.currentItem != item) {
+        return;
+      }
+      int64_t bitrate = indicatedBitrate > 0 ? (int64_t)indicatedBitrate : 0;
+      [strongSelf.eventListener videoPlayerDidChangeVideoSize:size bitrate:bitrate];
+    });
+  });
 }
 
 - (void)reportStatusForPlayerItem:(AVPlayerItem *)item {
