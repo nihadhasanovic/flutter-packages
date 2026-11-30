@@ -179,6 +179,10 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
     (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
   };
   _pixelBufferSource = [avFactory videoOutputWithOutputSettings:outputSettings];
+  // Added now rather than once the item is ready to play: on iOS 17+, adding an output to a ready
+  // item makes AVFoundation reconfigure it and wait on the main thread for the player's command
+  // queue, 20-45 ms while a video is starting.
+  [_player.currentItem addOutput:_pixelBufferSource.videoOutput];
 
   [asset loadValuesAsynchronouslyForKeys:@[ @"tracks" ] completionHandler:assetCompletionHandler];
 
@@ -391,7 +395,10 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
       break;
     case AVPlayerItemStatusReadyToPlay:
       if (!_isInitialized) {
-        [item addOutput:self.pixelBufferSource.videoOutput];
+        AVPlayerItemVideoOutput *videoOutput = self.pixelBufferSource.videoOutput;
+        if (videoOutput && ![item.outputs containsObject:videoOutput]) {
+          [item addOutput:videoOutput];
+        }
         [self reportInitialized];
         [self updatePlayingState];
       }
