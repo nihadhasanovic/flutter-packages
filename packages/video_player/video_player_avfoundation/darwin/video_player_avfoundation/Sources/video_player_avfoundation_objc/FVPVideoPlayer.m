@@ -530,6 +530,19 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
 }
 
 - (void)seekTo:(NSInteger)position completion:(void (^)(FlutterError *_Nullable))completion {
+  // A paused player already at the position has nothing to seek. Feeds seek a
+  // preloaded video to its start right before playing it; on iOS 17+ that
+  // seek still goes through the player's command queue, and the play and
+  // video output setup that follow wait behind it, which blocked the main
+  // thread for 30-70 ms while the swiped-to page was settling.
+  if (!_isPlaying && FVPCMTimeToMillis([_player currentTime]) == position) {
+    if (completion) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        completion(nil);
+      });
+    }
+    return;
+  }
   CMTime targetCMTime = CMTimeMake(position, 1000);
   CMTimeValue duration = _player.currentItem.asset.duration.value;
   // Without adding tolerance when seeking to duration,

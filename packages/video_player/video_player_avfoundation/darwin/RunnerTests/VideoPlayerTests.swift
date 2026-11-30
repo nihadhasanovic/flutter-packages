@@ -369,11 +369,35 @@ private let hlsAudioTestURI =
       viewProvider: StubViewProvider())
     let listener = StubEventListener()
     player.eventListener = listener
+    // The stub player has no item, so its current time and duration are both 0. A paused player
+    // skips a seek to its current time; a playing one seeks.
+    var error: FlutterError?
+    player.playWithError(&error)
+    #expect(error == nil)
 
     await asyncSeekTo(player: player, time: 0)
 
     #expect((inspectableAVPlayer.beforeTolerance?.intValue ?? 0) > 0)
     #expect((inspectableAVPlayer.afterTolerance?.intValue ?? 0) > 0)
+  }
+
+  @Test func seekToCurrentTimeWhilePausedIsSkipped() async {
+    let inspectableAVPlayer = InspectableAVPlayer()
+    let stubAVFactory = StubFVPAVFactory(player: inspectableAVPlayer)
+    let player = FVPVideoPlayer(
+      playerItem: StubPlayerItem(),
+      avFactory: stubAVFactory,
+      viewProvider: StubViewProvider())
+    let listener = StubEventListener()
+    player.eventListener = listener
+
+    await asyncSeekTo(player: player, time: 0)
+
+    #expect(!inspectableAVPlayer.lastSeekTime.isValid)
+
+    await asyncSeekTo(player: player, time: 1234)
+
+    #expect(inspectableAVPlayer.lastSeekTime == CMTimeMake(value: 1234, timescale: 1000))
   }
 
   @Test func setPreventsDisplaySleepDuringVideoPlayback() {
