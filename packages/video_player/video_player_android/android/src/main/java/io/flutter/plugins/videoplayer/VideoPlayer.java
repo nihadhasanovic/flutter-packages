@@ -677,7 +677,16 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
         trackSelector.buildUponParameters().setOverrideForType(override).build());
   }
 
-  public void dispose() {
+  /**
+   * The first half of {@link #dispose()}: detaches the player from Dart and stops it.
+   *
+   * <p>stop() tears the decoders down on the playback thread without waiting for it, which
+   * release() otherwise waits for on the calling thread.
+   */
+  public void stopForDispose() {
+    if (isDisposed) {
+      return;
+    }
     isDisposed = true;
     mainHandler.removeCallbacksAndMessages(null);
     if (disposeHandler != null) {
@@ -688,6 +697,11 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
       exoPlayerEventListener = null;
     }
     NetworkPriority.unregister(exoPlayer);
+    exoPlayer.stop();
+  }
+
+  public void dispose() {
+    stopForDispose();
     exoPlayer.release();
   }
 }
