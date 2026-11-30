@@ -30,7 +30,7 @@
   return instance;
 }
 
-+ (NSInteger)version {
++ (NSInteger)apiVersion {
   return 1;
 }
 

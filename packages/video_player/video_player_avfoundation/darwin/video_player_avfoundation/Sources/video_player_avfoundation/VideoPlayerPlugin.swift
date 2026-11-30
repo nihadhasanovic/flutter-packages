@@ -113,7 +113,7 @@ public final class VideoPlayerPlugin: NSObject, FlutterPlugin, AVFoundationVideo
     let arguments = call.arguments as? [String: Any]
     switch call.method {
     case "version":
-      result(PlaybackMetrics.version)
+      result(PlaybackMetrics.apiVersion)
     case "transferStats":
       guard let string = arguments?["url"] as? String, let url = URL(string: string) else {
         result(nil)
