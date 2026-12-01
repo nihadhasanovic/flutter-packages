@@ -40,7 +40,6 @@ import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
-import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.LoadControl;
 import androidx.media3.exoplayer.analytics.DefaultAnalyticsCollector;
 import androidx.media3.exoplayer.dash.DashMediaSource;
@@ -149,7 +148,7 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
                     asset.assetUrl, cacheDataSourceFactory, loggerOptions, videoPlayerBufferOptions));
 
     ExoPlayer exoPlayer = new ExoPlayer.Builder(context,
-            new DefaultRenderersFactory(context),
+            PacedVideoFrames.renderersFactory(context),
             mediaSourceFactory,
             trackSelector,
             loadControl,
