@@ -19,6 +19,7 @@ import androidx.media3.common.C;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.Timeline;
+import androidx.media3.common.Tracks;
 import androidx.media3.exoplayer.ExoPlayer;
 import java.time.Duration;
 import org.junit.Before;
@@ -69,6 +70,18 @@ public final class ExoPlayerEventListenerTest {
   @Before
   public void setUp() {
     eventListener = new TestExoPlayerEventListener(mockExoPlayer, mockCallbacks);
+  }
+
+  @Test
+  public void onTracksChangedSendsTrackChangesOnlyOnceASelectionAsksForThem() {
+    eventListener.onTracksChanged(Tracks.EMPTY);
+    verifyNoInteractions(mockCallbacks);
+
+    eventListener.reportTrackChanges();
+    eventListener.onTracksChanged(Tracks.EMPTY);
+
+    verify(mockCallbacks).onAudioTrackChanged(null);
+    verify(mockCallbacks).onVideoTrackChanged(null);
   }
 
   @Test

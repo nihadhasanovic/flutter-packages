@@ -392,6 +392,9 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
     if (trackSelector == null) {
       throw new IllegalStateException("Cannot select audio track: track selector is null");
     }
+    if (exoPlayerEventListener != null) {
+      exoPlayerEventListener.reportTrackChanges();
+    }
 
     // Get current tracks
     Tracks tracks = exoPlayer.getCurrentTracks();
@@ -494,6 +497,9 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
   public void selectVideoTrack(long groupIndex, long trackIndex) {
     if (trackSelector == null) {
       throw new IllegalStateException("Cannot select video track: track selector is null");
+    }
+    if (exoPlayerEventListener != null) {
+      exoPlayerEventListener.reportTrackChanges();
     }
 
     // Get current tracks

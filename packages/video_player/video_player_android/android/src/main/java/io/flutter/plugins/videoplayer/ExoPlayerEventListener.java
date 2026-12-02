@@ -36,6 +36,7 @@ public abstract class ExoPlayerEventListener implements Player.Listener {
   @Nullable private Long resolvedLocalDurationMs;
   private boolean triedLocalDurationFallback = false;
   private boolean firstFrameSent = false;
+  private boolean reportsTrackChanges = false;
   private final long createTimeMs = SystemClock.elapsedRealtime();
   // VPM diagnostics: stall tracking (BUFFERING after the first READY while playing).
   private boolean hasBeenReady = false;
@@ -304,8 +305,19 @@ public abstract class ExoPlayerEventListener implements Player.Listener {
     events.onIsPlayingStateUpdate(isPlaying);
   }
 
+  /**
+   * Sends track changes to Dart from now on. Dart reads them only to finish a track selection it
+   * asked for, so until one is made they were two main-thread messages per player nobody read.
+   */
+  void reportTrackChanges() {
+    reportsTrackChanges = true;
+  }
+
   @Override
   public void onTracksChanged(@NonNull Tracks tracks) {
+    if (!reportsTrackChanges) {
+      return;
+    }
     // Find the currently selected audio track and notify
     String selectedAudioTrackId = findSelectedAudioTrackId(tracks);
     events.onAudioTrackChanged(selectedAudioTrackId);
