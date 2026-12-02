@@ -489,9 +489,34 @@ void main() {
       final (AndroidVideoPlayer player, _, MockVideoPlayerInstanceApi playerApi) = setUpMockPlayer(
         playerId: 1,
       );
+      await player.play(1);
       await player.pause(1);
 
       verify(playerApi.pause());
+    });
+
+    test('does not send a value the player already has', () async {
+      final (
+        AndroidVideoPlayer player,
+        MockAndroidVideoPlayerApi api,
+        MockVideoPlayerInstanceApi playerApi,
+      ) = setUpMockPlayer(playerId: 1);
+      // A new player's own values.
+      await player.pause(1);
+      await player.setLooping(1, false);
+      await player.setVolume(1, 1.0);
+      await player.setPlaybackSpeed(1, 1.0);
+      // Values sent before.
+      await player.setMixWithOthers(true);
+      await player.setVolume(1, 0.0);
+      await player.setVolume(1, 0.0);
+
+      verifyNever(playerApi.pause());
+      verifyNever(playerApi.setLooping(false));
+      verifyNever(playerApi.setPlaybackSpeed(1.0));
+      verifyNever(playerApi.setVolume(1.0));
+      verify(playerApi.setVolume(0.0)).called(1);
+      verify(api.setMixWithOthers(true)).called(1);
     });
 
     group('setMixWithOthers', () {
