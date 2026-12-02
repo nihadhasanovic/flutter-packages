@@ -130,6 +130,12 @@ final class ExactHlsSegmentDownloader implements Downloader {
                 + " segs=" + segmentCount);
       }
       dataSpecs.add(getCompressibleDataSpec(mediaPlaylistUri));
+      // The player loads the first-listed variant's playlist before it can prepare, and ABR may
+      // pick yet another variant: cache them all, or a start with its segments on disk still
+      // waits for the network.
+      dataSpecs.addAll(
+          otherMediaPlaylistSpecs(
+              ((HlsMultivariantPlaylist) playlist).mediaPlaylistUrls, mediaPlaylistUri));
       mediaPlaylist =
           (HlsMediaPlaylist)
               ParsingLoadable.load(
@@ -274,6 +280,27 @@ final class ExactHlsSegmentDownloader implements Downloader {
     }
     Uri segmentUri = UriUtil.resolveToUri(baseUri, segment.url);
     out.add(new DataSpec(segmentUri, segment.byteRangeOffset, segment.byteRangeLength));
+  }
+
+  /**
+   * Data specs for every media playlist except {@code chosen}. They are flagged so the shared
+   * bandwidth meter skips them: a 1 KB body read in a millisecond or two is a noisy sample that
+   * could move the variant ABR picks.
+   */
+  @VisibleForTesting
+  static List<DataSpec> otherMediaPlaylistSpecs(
+      @NonNull List<Uri> mediaPlaylistUrls, @NonNull Uri chosen) {
+    List<DataSpec> specs = new ArrayList<>();
+    for (Uri uri : mediaPlaylistUrls) {
+      if (!uri.equals(chosen)) {
+        specs.add(
+            new DataSpec.Builder()
+                .setUri(uri)
+                .setFlags(DataSpec.FLAG_ALLOW_GZIP | DataSpec.FLAG_MIGHT_NOT_USE_FULL_NETWORK_SPEED)
+                .build());
+      }
+    }
+    return specs;
   }
 
   private static DataSpec getCompressibleDataSpec(Uri uri) {
