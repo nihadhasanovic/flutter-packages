@@ -5,6 +5,7 @@
 package io.flutter.plugins.videoplayer;
 
 import android.content.Context;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.LongSparseArray;
@@ -12,6 +13,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 import androidx.media3.datasource.cache.CacheDataSink;
@@ -54,6 +56,9 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
   private final Map<String, Downloader> preloadDownloadersByUri = new ConcurrentHashMap<>();
 
   private final ExecutorService preloadExecutor = Executors.newFixedThreadPool(2);
+  // Playlist-only prefetches (segmentCount 0) run apart, so a run of them never queues ahead of
+  // the segment prefetches of the videos next in line.
+  private final ExecutorService playlistExecutor = Executors.newSingleThreadExecutor();
   private final Handler mainThreadHandler = new Handler(Looper.getMainLooper());
 
   /** How long {@link #dispose(long)} lets a stopped player tear its decoders down before release. */
@@ -129,6 +134,7 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
     }
     preloadDownloadersByUri.clear();
     preloadExecutor.shutdownNow();
+    playlistExecutor.shutdownNow();
   }
 
   @Override
@@ -353,6 +359,31 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
     // preloads, and without them the estimate stays at its optimistic initial value longer).
     httpDataSourceFactory.setTransferListener(
         DefaultBandwidthMeter.getSingletonInstance(flutterState.applicationContext));
+
+    if (segmentCount == 0) {
+      // Playlists only, into memory (PlaylistMemory), on their own thread: a run of them never
+      // queues ahead of the segment prefetches of the videos next in line.
+      DataSource.Factory network = CountingDataSource.wrap(httpDataSourceFactory);
+      playlistExecutor.execute(
+          () -> {
+            Throwable error = null;
+            try {
+              PlaylistMemory.prefetch(network, Uri.parse(uri));
+            } catch (Exception e) {
+              error = e;
+            }
+            final Throwable finalError = error;
+            mainThreadHandler.post(
+                () -> {
+                  if (finalError != null) {
+                    ResultCompat.failure(finalError, callback);
+                  } else {
+                    ResultCompat.success(null, callback);
+                  }
+                });
+          });
+      return;
+    }
 
     SimpleCache simpleCache =
         SimpleCacheSingleton.getInstance(
