@@ -146,7 +146,12 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
             loadControl,
             DefaultBandwidthMeter.getSingletonInstance(context),
             new DefaultAnalyticsCollector(Clock.DEFAULT)
-    ).build();
+    )
+        // Only the OS's media metrics read these reports, and building them for every player
+        // event took ~2% of the main thread while scrolling. Playback is unchanged: the codec
+        // and audio session id is still set.
+        .setUsePlatformDiagnostics(false)
+        .build();
     PlaybackMetrics.attach(exoPlayer);
 
     return exoPlayer;
