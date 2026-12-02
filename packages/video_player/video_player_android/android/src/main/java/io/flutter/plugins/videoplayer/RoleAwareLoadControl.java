@@ -29,10 +29,16 @@ import androidx.media3.exoplayer.upstream.Allocator;
 @UnstableApi
 final class RoleAwareLoadControl implements LoadControl {
   private final LoadControl delegate;
-  private final long preloadBufferUs;
+  // A pooled player's cap follows the video it holds (setPreloadBufferUs); read on its playback
+  // thread.
+  private volatile long preloadBufferUs;
 
   RoleAwareLoadControl(@NonNull LoadControl delegate, long preloadBufferUs) {
     this.delegate = delegate;
+    this.preloadBufferUs = preloadBufferUs;
+  }
+
+  void setPreloadBufferUs(long preloadBufferUs) {
     this.preloadBufferUs = preloadBufferUs;
   }
 

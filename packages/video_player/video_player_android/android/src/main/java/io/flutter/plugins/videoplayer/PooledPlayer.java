@@ -1,0 +1,340 @@
+// Copyright 2013 The Flutter Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+package io.flutter.plugins.videoplayer;
+
+import android.content.Context;
+import android.media.MediaFormat;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
+import androidx.media3.common.Format;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.common.VideoSize;
+import androidx.media3.common.util.Clock;
+import androidx.media3.common.util.UnstableApi;
+import androidx.media3.datasource.DefaultDataSource;
+import androidx.media3.exoplayer.DefaultLoadControl;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.LoadControl;
+import androidx.media3.exoplayer.analytics.DefaultAnalyticsCollector;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
+import androidx.media3.exoplayer.video.VideoFrameMetadataListener;
+import androidx.media3.extractor.DefaultExtractorsFactory;
+import io.flutter.view.TextureRegistry;
+import java.util.Map;
+
+/**
+ * One player of the {@link FeedPlayerPool} and the Flutter texture it draws into for its whole
+ * life. It has a playback thread of its own (a plain {@link ExoPlayer.Builder}), and is built like
+ * the plugin's per-video players: same renderers and frame pacing, load control, track selection
+ * and cache.
+ *
+ * <p>The surface is attached once and swapped only when Flutter replaces it: replacing a player's
+ * surface blocks the calling thread, here the UI thread. A new video is prepared without {@code
+ * stop()} in between, so the player keeps its decoder.
+ *
+ * <p>Every event carries the generation Dart gave the video, so Dart can drop events about a video
+ * the player no longer holds. The first frame of a video is reported only once a frame prepared
+ * after it reaches the surface: the texture shows the previous video until then.
+ */
+@UnstableApi
+final class PooledPlayer
+    implements Player.Listener, VideoFrameMetadataListener, TextureRegistry.SurfaceProducer.Callback {
+  /** Receives the player's events on the main thread. */
+  interface Events {
+    void onEvent(@NonNull Map<String, Object> event);
+  }
+
+  final int id;
+  private final ExoPlayer player;
+  private final TextureRegistry.SurfaceProducer surfaceProducer;
+  private final Events events;
+  private final Context context;
+  private final DefaultMediaSourceFactory mediaSources;
+  private final CustomAdaptiveTrackSelectionFactory trackSelections;
+  private final VpmAnalyticsListener vpm;
+  @Nullable private final RoleAwareLoadControl roleAwareLoadControl;
+  private final FeedPlayerPool.Options options;
+  private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+  /** The generation of the prepared video. Main thread. */
+  private long generation = -1;
+
+  /**
+   * The generation whose frames the renderer is producing: set on the playback thread by a
+   * message sent right after {@code prepare()}, so it changes exactly between the last frame of
+   * the previous video and the first of this one.
+   */
+  private volatile long renderGeneration = -1;
+
+  /** The last generation reported as on the surface. Playback thread. */
+  private long reportedGeneration = -1;
+
+  /** Set when the surface was replaced: the next frame is reported as a first frame again. */
+  private volatile boolean surfaceReplaced;
+
+  private long preparedAtMs;
+  private boolean isReady;
+  private boolean isStalled;
+  private boolean hasFirstFrame;
+  @Nullable private String fileName;
+
+  PooledPlayer(
+      int id,
+      @NonNull Context context,
+      @NonNull TextureRegistry.SurfaceProducer surfaceProducer,
+      @NonNull FeedPlayerPool.Options options,
+      @NonNull Events events) {
+    this.id = id;
+    this.context = context;
+    this.surfaceProducer = surfaceProducer;
+    this.options = options;
+    this.events = events;
+    mediaSources = new DefaultMediaSourceFactory(context, new DefaultExtractorsFactory());
+    trackSelections =
+        new CustomAdaptiveTrackSelectionFactory(
+            "", null, options.loggerOptions, options.bufferOptions);
+    final int[] loadControlMs = VideoPlayer.resolveLoadControlMs(options.bufferOptions);
+    LoadControl loadControl =
+        new DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                loadControlMs[0],
+                loadControlMs[1],
+                Math.toIntExact(options.bufferOptions.bufferForPlaybackMs),
+                Math.toIntExact(options.bufferOptions.bufferForPlaybackAfterRebufferMs))
+            .build();
+    if (loadControlMs[2] > 0) {
+      roleAwareLoadControl = new RoleAwareLoadControl(loadControl, loadControlMs[2] * 1000L);
+      loadControl = roleAwareLoadControl;
+    } else {
+      roleAwareLoadControl = null;
+    }
+    // A plain builder: each pooled player gets its own playback thread, so a neighbour's new
+    // decoder is never created on the thread that paces the playing video.
+    player =
+        new ExoPlayer.Builder(
+                context,
+                PacedVideoFrames.renderersFactory(context),
+                mediaSources,
+                new DefaultTrackSelector(context, trackSelections),
+                loadControl,
+                DefaultBandwidthMeter.getSingletonInstance(context),
+                new DefaultAnalyticsCollector(Clock.DEFAULT))
+            .setUsePlatformDiagnostics(false)
+            .build();
+    PlaybackMetrics.attach(player);
+    vpm = new VpmAnalyticsListener("");
+    player.addAnalyticsListener(vpm);
+    player.addListener(this);
+    player.setVideoFrameMetadataListener(this);
+    player.setAudioAttributes(
+        new AudioAttributes.Builder().setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
+        /* handleAudioFocus= */ true);
+    NetworkPriority.register(player);
+    surfaceProducer.setCallback(this);
+    player.setVideoSurface(surfaceProducer.getSurface());
+  }
+
+  long textureId() {
+    return surfaceProducer.id();
+  }
+
+  /**
+   * Loads {@code url}, paused: the player decodes and shows its first frame at once. {@code
+   * bufferOptions} are the video's own, as a per-video player gets them.
+   */
+  void prepare(@NonNull String url, long generation, @NonNull VideoPlayerBufferOptions bufferOptions) {
+    this.generation = generation;
+    isReady = false;
+    isStalled = false;
+    hasFirstFrame = false;
+    preparedAtMs = SystemClock.elapsedRealtime();
+    Uri uri = Uri.parse(url);
+    fileName = uri.getLastPathSegment();
+    vpm.setFile(fileName == null ? "" : fileName);
+    player.setPlayWhenReady(false);
+    // The paused-player cap, the cache-aware track selection and the data source follow the video.
+    int preloadCapMs = VideoPlayer.resolveLoadControlMs(bufferOptions)[2];
+    if (roleAwareLoadControl != null && preloadCapMs > 0) {
+      roleAwareLoadControl.setPreloadBufferUs(preloadCapMs * 1000L);
+    }
+    CacheDataSourceFactory cache =
+        options.enableCache
+            ? new CacheDataSourceFactory(
+                context,
+                options.maxCacheBytes,
+                options.maxFileBytes,
+                options.cacheDirectory,
+                url,
+                options.loggerOptions,
+                options.httpHeaders)
+            : null;
+    trackSelections.setVideo(url, cache, bufferOptions);
+    mediaSources.setDataSourceFactory(
+        cache != null ? cache : CountingDataSource.wrap(new DefaultDataSource.Factory(context)));
+    // No stop() in between: a player that goes straight to its next video keeps its decoder.
+    player.setMediaSource(mediaSources.createMediaSource(MediaItem.fromUri(uri)));
+    player.prepare();
+    long marker = generation;
+    player
+        .createMessage((messageType, payload) -> renderGeneration = marker)
+        .setLooper(player.getPlaybackLooper())
+        .send();
+  }
+
+  void play() {
+    // Stopped in the background to free its decoder.
+    if (player.getPlaybackState() == Player.STATE_IDLE) {
+      player.prepare();
+    }
+    player.play();
+  }
+
+  void pause() {
+    player.pause();
+  }
+
+  /**
+   * The player's video left the feed's window: it pauses and loads no more of it, as a disposed
+   * player stops, but keeps its decoder for the next video. The next prepare sets the cap again.
+   */
+  void park() {
+    player.pause();
+    if (roleAwareLoadControl != null) {
+      roleAwareLoadControl.setPreloadBufferUs(0);
+    }
+  }
+
+  void seekTo(long positionMs) {
+    player.seekTo(positionMs);
+  }
+
+  void setVolume(double volume) {
+    player.setVolume((float) Math.max(0.0, Math.min(1.0, volume)));
+  }
+
+  void setLooping(boolean looping) {
+    player.setRepeatMode(looping ? Player.REPEAT_MODE_ALL : Player.REPEAT_MODE_OFF);
+  }
+
+  long[] position() {
+    return new long[] {player.getCurrentPosition(), player.getBufferedPosition()};
+  }
+
+  /** Frees the decoder and the buffered video, as in the background. The next play prepares again. */
+  void stop() {
+    player.stop();
+  }
+
+  void release() {
+    NetworkPriority.unregister(player);
+    player.release();
+    surfaceProducer.release();
+  }
+
+  // --- Player.Listener (main thread) ---
+
+  @Override
+  public void onPlaybackStateChanged(int playbackState) {
+    if (playbackState == Player.STATE_READY && !isReady) {
+      isReady = true;
+      // As the plugin's texture players report it (TextureExoPlayerEventListener.sendInitialized).
+      Map<String, Object> event = event("ready");
+      event.put("durationMs", player.getDuration());
+      VideoSize size = player.getVideoSize();
+      event.put("width", size.width);
+      event.put("height", size.height);
+      Format format = player.getVideoFormat();
+      int rotation = 0;
+      if (size.width != 0 && size.height != 0 && !surfaceProducer.handlesCropAndRotation() && format != null) {
+        rotation = format.rotationDegrees % 90 == 0 ? format.rotationDegrees : 0;
+      }
+      event.put("rotation", rotation);
+      events.onEvent(event);
+    }
+    if (playbackState == Player.STATE_BUFFERING && hasFirstFrame && player.getPlayWhenReady()) {
+      isStalled = true;
+      Map<String, Object> event = event("buffering");
+      event.put("value", true);
+      events.onEvent(event);
+    } else if (playbackState == Player.STATE_READY && isStalled) {
+      isStalled = false;
+      Map<String, Object> event = event("buffering");
+      event.put("value", false);
+      events.onEvent(event);
+    }
+  }
+
+  @Override
+  public void onPlayerError(@NonNull PlaybackException error) {
+    if (Vpm.isEnabled()) Vpm.log("error code=" + error.errorCode + " msg=" + error.getMessage());
+    Map<String, Object> event = event("error");
+    event.put("message", error.getErrorCodeName() + ": " + error.getMessage());
+    events.onEvent(event);
+  }
+
+  private Map<String, Object> event(String type) {
+    Map<String, Object> event = new java.util.HashMap<>();
+    event.put("player", id);
+    event.put("generation", generation);
+    event.put("type", type);
+    return event;
+  }
+
+  // --- VideoFrameMetadataListener (playback thread) ---
+
+  @Override
+  public void onVideoFrameAboutToBeRendered(
+      long presentationTimeUs,
+      long releaseTimeNs,
+      @NonNull Format format,
+      @Nullable MediaFormat mediaFormat) {
+    long shown = renderGeneration;
+    if (shown < 0 || (shown == reportedGeneration && !surfaceReplaced)) return;
+    reportedGeneration = shown;
+    surfaceReplaced = false;
+    // The pacing hands the frame to the surface one frame latency before its release time.
+    long onSurfaceNs = releaseTimeNs - PacedVideoFrames.frameLatencyNs();
+    long delayMs = Math.max(0, (onSurfaceNs - System.nanoTime() + 999_999) / 1_000_000);
+    mainHandler.postDelayed(() -> onFirstFrameOnSurface(shown), delayMs);
+  }
+
+  private void onFirstFrameOnSurface(long shownGeneration) {
+    if (shownGeneration != generation) return;
+    hasFirstFrame = true;
+    if (Vpm.isEnabled()) {
+      Vpm.log(
+          "firstFrame id=" + fileName + " sinceCreateMs=" + (SystemClock.elapsedRealtime() - preparedAtMs)
+              + " pool=" + id);
+    }
+    events.onEvent(event("firstFrame"));
+  }
+
+  // --- SurfaceProducer.Callback (main thread) ---
+
+  @Override
+  public void onSurfaceAvailable() {
+    surfaceReplaced = true;
+    player.setVideoSurface(surfaceProducer.getSurface());
+  }
+
+  @Override
+  public void onSurfaceCleanup() {
+    // The new surface shows nothing until the next frame: Dart puts the poster back meanwhile.
+    surfaceReplaced = true;
+    hasFirstFrame = false;
+    player.setVideoSurface(null);
+    events.onEvent(event("surfaceLost"));
+  }
+}

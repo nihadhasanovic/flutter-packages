@@ -76,6 +76,17 @@ public final class RoleAwareLoadControlTest {
   }
 
   @Test
+  public void aPooledPlayerTakesTheCapOfTheVideoItLoads() {
+    LoadControl.Parameters between = params(false, PRELOAD_BUFFER_US + 500_000);
+    when(delegate.shouldContinueLoading(between)).thenReturn(true);
+    assertFalse(loadControl.shouldContinueLoading(between));
+
+    loadControl.setPreloadBufferUs(PRELOAD_BUFFER_US + 1_000_000);
+
+    assertTrue(loadControl.shouldContinueLoading(between));
+  }
+
+  @Test
   public void pausedBelowCapDelegates() {
     LoadControl.Parameters below = params(false, PRELOAD_BUFFER_US - 1);
     when(delegate.shouldContinueLoading(below)).thenReturn(true);

@@ -12,15 +12,23 @@ import com.google.common.collect.ImmutableList;
 @UnstableApi
 public class CustomAdaptiveTrackSelectionFactory extends AdaptiveTrackSelection.Factory {
 
-    private final String assetUrl;
-    private final CacheDataSourceFactory cacheDataSourceFactory;
+    // Changed by a pooled player for each video it loads (setVideo); read on its playback thread.
+    private volatile String assetUrl;
+    private volatile CacheDataSourceFactory cacheDataSourceFactory;
     private final VideoPlayerLoggerOptions loggerOptions;
-    private final VideoPlayerBufferOptions bufferOptions;
+    private volatile VideoPlayerBufferOptions bufferOptions;
 
     public CustomAdaptiveTrackSelectionFactory(String assetUrl, CacheDataSourceFactory cacheDataSourceFactory, VideoPlayerLoggerOptions loggerOptions, VideoPlayerBufferOptions bufferOptions) {
         this.assetUrl = assetUrl;
         this.cacheDataSourceFactory = cacheDataSourceFactory;
         this.loggerOptions = loggerOptions;
+        this.bufferOptions = bufferOptions;
+    }
+
+    /** The video a pooled player loads next ({@link PooledPlayer}), set before it prepares it. */
+    void setVideo(String assetUrl, CacheDataSourceFactory cacheDataSourceFactory, VideoPlayerBufferOptions bufferOptions) {
+        this.assetUrl = assetUrl;
+        this.cacheDataSourceFactory = cacheDataSourceFactory;
         this.bufferOptions = bufferOptions;
     }
 

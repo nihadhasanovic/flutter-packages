@@ -39,6 +39,18 @@ import java.util.List;
 final class PacedVideoFrames {
   private PacedVideoFrames() {}
 
+  /** The latest app-frame latency any paced decoder sampled; 0 before the first sample. */
+  private static volatile long lastFrameLatencyNs;
+
+  /**
+   * How long before its release time a paced frame reaches the surface: 0 when frames go out
+   * unpaced, which hands them over at once, so a frame is on the surface by its release time
+   * either way.
+   */
+  static long frameLatencyNs() {
+    return lastFrameLatencyNs;
+  }
+
   /**
    * Media3's default renderers; from Android 13, with video decoders that hand frames over paced.
    * Call on the main thread.
@@ -91,9 +103,10 @@ final class PacedVideoFrames {
     private long frameLatencySampledAtNs;
     private final Choreographer.VsyncCallback sampleFrameLatency =
         frameData ->
-            frameLatencyNs =
-                frameData.getPreferredFrameTimeline().getExpectedPresentationTimeNanos()
-                    - frameData.getFrameTimeNanos();
+            lastFrameLatencyNs =
+                frameLatencyNs =
+                    frameData.getPreferredFrameTimeline().getExpectedPresentationTimeNanos()
+                        - frameData.getFrameTimeNanos();
 
     PacedCodecAdapter(MediaCodecAdapter codec, Choreographer choreographer, Clock clock) {
       this.codec = codec;

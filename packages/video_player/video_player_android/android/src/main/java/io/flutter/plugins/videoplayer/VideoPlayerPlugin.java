@@ -49,6 +49,7 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
   private final LongSparseArray<VideoPlayer> videoPlayers = new LongSparseArray<>();
   private FlutterState flutterState;
   @Nullable private PlaybackMetrics.Channel metricsChannel;
+  @Nullable private FeedPlayerPool feedPlayerPool;
   private final VideoPlayerOptions sharedOptions = new VideoPlayerOptions();
   private long nextPlayerIdentifier = 1;
 
@@ -83,6 +84,12 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
             binding.getTextureRegistry());
     flutterState.startListening(this, binding.getBinaryMessenger());
     metricsChannel = new PlaybackMetrics.Channel(binding.getBinaryMessenger(), videoPlayers::get);
+    // The feeds' players; created on the first feed video (FeedPlayerPool.create).
+    feedPlayerPool =
+        new FeedPlayerPool(
+            binding.getApplicationContext(),
+            binding.getBinaryMessenger(),
+            binding.getTextureRegistry());
 
     // Housekeeping for the per-video cached-segment metadata files (runs off the main thread).
     CachedSegmentIndex.scheduleCleanup(binding.getApplicationContext());
@@ -103,6 +110,11 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
     if (metricsChannel != null) {
       metricsChannel.dispose();
       metricsChannel = null;
+    }
+    // Before the engine goes: a frame reaching the texture of a detached engine crashes it.
+    if (feedPlayerPool != null) {
+      feedPlayerPool.dispose();
+      feedPlayerPool = null;
     }
     flutterState = null;
     ApplicationContextHolder.set(null);

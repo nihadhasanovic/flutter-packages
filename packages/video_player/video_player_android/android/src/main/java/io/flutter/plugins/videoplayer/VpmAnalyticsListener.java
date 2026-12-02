@@ -12,10 +12,15 @@ import androidx.media3.exoplayer.source.MediaLoadData;
 final class VpmAnalyticsListener implements AnalyticsListener {
   private static final double BANDWIDTH_CHANGE_FRACTION = 0.2;
 
-  private final String file;
+  // A pooled player's listener follows the video it holds (setFile).
+  private volatile String file;
   private long lastLoggedBandwidth = -1;
 
   VpmAnalyticsListener(@NonNull String file) {
+    this.file = file;
+  }
+
+  void setFile(@NonNull String file) {
     this.file = file;
   }
 

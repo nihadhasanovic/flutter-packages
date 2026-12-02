@@ -1,0 +1,211 @@
+// Copyright 2013 The Flutter Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+package io.flutter.plugins.videoplayer;
+
+import android.content.ComponentCallbacks2;
+import android.content.Context;
+import android.content.res.Configuration;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.media3.common.util.UnstableApi;
+import io.flutter.plugin.common.BinaryMessenger;
+import io.flutter.plugin.common.MethodCall;
+import io.flutter.plugin.common.MethodChannel;
+import io.flutter.view.TextureRegistry;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * The feeds' players: a few {@link PooledPlayer}s kept for the app's life, each with its own
+ * playback thread and its own Flutter texture, so starting a video creates no player, no texture
+ * and no decoder. Dart decides which video each player holds (channel {@value #CHANNEL}); every
+ * method runs on the main thread and only posts to the players' playback threads.
+ */
+@UnstableApi
+final class FeedPlayerPool implements MethodChannel.MethodCallHandler, ComponentCallbacks2 {
+  static final String CHANNEL = "buzzer/feed_player_pool";
+
+  /** What every pooled player shares; the per-video buffer options come with each prepare. */
+  static final class Options {
+    long maxCacheBytes;
+    long maxFileBytes;
+    String cacheDirectory;
+    boolean enableCache;
+    Map<String, String> httpHeaders = Collections.emptyMap();
+    VideoPlayerBufferOptions bufferOptions;
+    final VideoPlayerLoggerOptions loggerOptions =
+        new VideoPlayerLoggerOptions(false, false, false, false);
+  }
+
+  private final Context context;
+  private final TextureRegistry textures;
+  private final MethodChannel channel;
+  private final List<PooledPlayer> players = new ArrayList<>();
+
+  FeedPlayerPool(
+      @NonNull Context context, @NonNull BinaryMessenger messenger, @NonNull TextureRegistry textures) {
+    this.context = context;
+    this.textures = textures;
+    channel = new MethodChannel(messenger, CHANNEL);
+    channel.setMethodCallHandler(this);
+    context.registerComponentCallbacks(this);
+  }
+
+  void dispose() {
+    channel.setMethodCallHandler(null);
+    context.unregisterComponentCallbacks(this);
+    releasePlayers();
+  }
+
+  private void releasePlayers() {
+    for (PooledPlayer player : players) {
+      player.release();
+    }
+    players.clear();
+  }
+
+  @Override
+  public void onMethodCall(@NonNull MethodCall call, @NonNull MethodChannel.Result result) {
+    if (call.method.equals("create")) {
+      result.success(create(call));
+      return;
+    }
+    if (call.method.equals("stop")) {
+      for (PooledPlayer player : players) player.stop();
+      result.success(null);
+      return;
+    }
+    if (call.method.equals("dispose")) {
+      releasePlayers();
+      result.success(null);
+      return;
+    }
+    Number index = call.argument("player");
+    PooledPlayer player =
+        index != null && index.intValue() >= 0 && index.intValue() < players.size()
+            ? players.get(index.intValue())
+            : null;
+    if (player == null) {
+      result.error("no_player", "No pooled player " + index, null);
+      return;
+    }
+    switch (call.method) {
+      case "prepare":
+        player.prepare(
+            call.argument("url"),
+            ((Number) call.argument("generation")).longValue(),
+            bufferOptions(call.argument("buffer")));
+        result.success(null);
+        return;
+      case "play":
+        player.play();
+        result.success(null);
+        return;
+      case "pause":
+        player.pause();
+        result.success(null);
+        return;
+      case "park":
+        player.park();
+        result.success(null);
+        return;
+      case "seekTo":
+        player.seekTo(((Number) call.argument("positionMs")).longValue());
+        result.success(null);
+        return;
+      case "setVolume":
+        player.setVolume(((Number) call.argument("volume")).doubleValue());
+        result.success(null);
+        return;
+      case "setLooping":
+        player.setLooping(Boolean.TRUE.equals(call.argument("looping")));
+        result.success(null);
+        return;
+      case "position":
+        long[] position = player.position();
+        List<Long> reply = new ArrayList<>(2);
+        reply.add(position[0]);
+        reply.add(position[1]);
+        result.success(reply);
+        return;
+      default:
+        result.notImplemented();
+    }
+  }
+
+  /** Creates the players once and returns their texture ids, in pool order. */
+  private List<Long> create(MethodCall call) {
+    if (players.isEmpty()) {
+      Options options = new Options();
+      options.maxCacheBytes = ((Number) call.argument("maxCacheBytes")).longValue();
+      options.maxFileBytes = ((Number) call.argument("maxFileBytes")).longValue();
+      options.cacheDirectory = call.argument("cacheDirectory");
+      options.enableCache = Boolean.TRUE.equals(call.argument("enableCache"));
+      Map<String, String> headers = call.argument("httpHeaders");
+      if (headers != null) options.httpHeaders = headers;
+      options.bufferOptions = bufferOptions(call.argument("buffer"));
+      int count = ((Number) call.argument("count")).intValue();
+      for (int id = 0; id < count; id++) {
+        players.add(
+            new PooledPlayer(
+                id,
+                context,
+                textures.createSurfaceProducer(),
+                options,
+                event -> channel.invokeMethod("event", event)));
+      }
+    }
+    List<Long> ids = new ArrayList<>(players.size());
+    for (PooledPlayer player : players) ids.add(player.textureId());
+    return ids;
+  }
+
+  @NonNull
+  private static VideoPlayerBufferOptions bufferOptions(@Nullable Map<String, Object> m) {
+    if (m == null) {
+      throw new IllegalArgumentException("buffer options missing");
+    }
+    return new VideoPlayerBufferOptions(
+        asLong(m.get("minBufferMs")),
+        asLong(m.get("maxBufferMs")),
+        asLong(m.get("bufferForPlaybackMs")),
+        asLong(m.get("bufferForPlaybackAfterRebufferMs")),
+        asLong(m.get("minDurationForQualityIncreaseMs")),
+        asLong(m.get("maxDurationForQualityDecreaseMs")),
+        asLong(m.get("minDurationToRetainAfterDiscardMs")),
+        asLong(m.get("maxWidthToDiscard")).intValue(),
+        asLong(m.get("maxHeightToDiscard")).intValue(),
+        ((Number) m.get("bandwidthFraction")).doubleValue(),
+        ((Number) m.get("bufferedFractionToLiveEdgeForQualityIncrease")).doubleValue(),
+        m.get("playingMinBufferMs") == null ? null : asLong(m.get("playingMinBufferMs")),
+        m.get("playingMaxBufferMs") == null ? null : asLong(m.get("playingMaxBufferMs")));
+  }
+
+  private static Long asLong(Object value) {
+    return ((Number) value).longValue();
+  }
+
+  /**
+   * Gives the hardware decoders back while the app is in the background: they are shared by the
+   * whole system, and every player is paused there anyway.
+   */
+  @Override
+  public void onTrimMemory(int level) {
+    if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+      for (PooledPlayer player : players) player.stop();
+    }
+  }
+
+  @Override
+  public void onConfigurationChanged(@NonNull Configuration newConfig) {}
+
+  /** Required by {@link android.content.ComponentCallbacks}; {@link #onTrimMemory} replaces it. */
+  @Deprecated
+  @Override
+  public void onLowMemory() {}
+
+}
