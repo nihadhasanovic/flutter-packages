@@ -35,21 +35,13 @@ import android.util.Log;
 import androidx.annotation.OptIn;
 import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.util.Clock;
-import androidx.media3.common.util.Util;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.LoadControl;
 import androidx.media3.exoplayer.analytics.DefaultAnalyticsCollector;
-import androidx.media3.exoplayer.dash.DashMediaSource;
-import androidx.media3.exoplayer.dash.DefaultDashChunkSource;
-import androidx.media3.exoplayer.hls.HlsMediaSource;
-import androidx.media3.exoplayer.smoothstreaming.DefaultSsChunkSource;
-import androidx.media3.exoplayer.smoothstreaming.SsMediaSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
-import androidx.media3.exoplayer.source.MediaSource;
-import androidx.media3.exoplayer.source.ProgressiveMediaSource;
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 import androidx.media3.extractor.DefaultExtractorsFactory;
 
@@ -157,11 +149,6 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
     ).build();
     PlaybackMetrics.attach(exoPlayer);
 
-    if (httpVideoAsset != null) {
-      MediaSource mediaSource = buildMediaSource(uri, dataSourceFactory, httpVideoAsset.streamingFormat);
-      exoPlayer.setMediaSource(mediaSource);
-    }
-
     return exoPlayer;
   }
 
@@ -207,53 +194,6 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
 
     if (httpHeadersNotEmpty) {
       httpDataSourceFactory.setDefaultRequestProperties(httpHeaders);
-    }
-  }
-
-  @OptIn(markerClass = UnstableApi.class)
-  private static MediaSource buildMediaSource(
-          Uri uri, DataSource.Factory mediaDataSourceFactory, VideoAsset.StreamingFormat streamingFormat) {
-    int type;
-    if (streamingFormat == null) {
-      type = Util.inferContentType(uri);
-    } else {
-      switch (streamingFormat) {
-        case SMOOTH:
-          type = C.CONTENT_TYPE_SS;
-          break;
-        case DYNAMIC_ADAPTIVE:
-          type = C.CONTENT_TYPE_DASH;
-          break;
-        case HTTP_LIVE:
-          type = C.CONTENT_TYPE_HLS;
-          break;
-        case UNKNOWN:
-          type = C.CONTENT_TYPE_OTHER;
-          break;
-        default:
-          type = -1;
-          break;
-      }
-    }
-    switch (type) {
-      case C.CONTENT_TYPE_SS:
-        return new SsMediaSource.Factory(
-                new DefaultSsChunkSource.Factory(mediaDataSourceFactory), mediaDataSourceFactory)
-                .createMediaSource(MediaItem.fromUri(uri));
-      case C.CONTENT_TYPE_DASH:
-        return new DashMediaSource.Factory(
-                new DefaultDashChunkSource.Factory(mediaDataSourceFactory), mediaDataSourceFactory)
-                .createMediaSource(MediaItem.fromUri(uri));
-      case C.CONTENT_TYPE_HLS:
-        return new HlsMediaSource.Factory(mediaDataSourceFactory)
-                .createMediaSource(MediaItem.fromUri(uri));
-      case C.CONTENT_TYPE_OTHER:
-        return new ProgressiveMediaSource.Factory(mediaDataSourceFactory)
-                .createMediaSource(MediaItem.fromUri(uri));
-      default:
-      {
-        throw new IllegalStateException("Unsupported type: " + type);
-      }
     }
   }
 
