@@ -6,9 +6,11 @@ package io.flutter.plugins.videoplayer;
 
 import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
+import static org.robolectric.Shadows.shadowOf;
 
 import android.content.Context;
 import android.net.ConnectivityManager;
+import android.os.Looper;
 import android.util.LongSparseArray;
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.plugin.platform.PlatformViewRegistry;
@@ -144,9 +146,20 @@ public class VideoPlayerPluginTest {
           return Unit.INSTANCE;
         });
 
-    // Answered at once and successfully: the mock context has no cache directory, so a download
-    // would have failed or thrown.
+    // Answered successfully once the preload thread has checked Data Saver: the mock context has
+    // no cache directory, so a download would have failed.
+    for (int i = 0; i < 500 && answer[0] == null; i++) {
+      shadowOf(Looper.getMainLooper()).idle();
+      if (answer[0] == null) {
+        try {
+          Thread.sleep(10);
+        } catch (InterruptedException e) {
+          throw new AssertionError(e);
+        }
+      }
+    }
     assertNotNull(answer[0]);
     assertEquals("Success(null)", answer[0].toString());
+    verify(connectivity).getRestrictBackgroundStatus();
   }
 }

@@ -360,13 +360,6 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
       ResultCompat.success(null, callback);
       return;
     }
-    if (segmentCount > 0 && isDataSaverOn()) {
-      // Data Saver asks apps to use as little data as they can: only the players around the video
-      // on screen load, not the videos further out. Playlists (segmentCount 0) are a few KB each.
-      ResultCompat.success(null, callback);
-      return;
-    }
-
     cancelPreload(uri);
 
     DefaultHttpDataSource.Factory httpDataSourceFactory = new DefaultHttpDataSource.Factory();
@@ -433,7 +426,12 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
         () -> {
           Throwable error = null;
           try {
-            downloader.download(null);
+            // Data Saver asks apps to use as little data as they can: only the players around the
+            // video on screen load, not the videos further out. Playlists (segmentCount 0) are a
+            // few KB each. Checked here: its two system calls took up to 10 ms on the main thread.
+            if (!isDataSaverOn()) {
+              downloader.download(null);
+            }
           } catch (InterruptedException e) {
             // Canceled via cancelPreload() - not an error condition.
             Thread.currentThread().interrupt();
