@@ -33,7 +33,8 @@ kotlin {
 
 android {
     namespace = "io.flutter.plugins.videoplayer"
-    compileSdk = flutter.compileSdkVersion
+    // Media3 1.12 needs 37 or later to compile against.
+    compileSdk = maxOf(flutter.compileSdkVersion, 37)
 
     defaultConfig {
         minSdk = 24
@@ -53,7 +54,7 @@ android {
     }
 
     dependencies {
-        val exoplayerVersion = "1.9.2"
+        val exoplayerVersion = "1.12.0-rc01"
         implementation("androidx.media3:media3-exoplayer:${exoplayerVersion}")
         implementation("androidx.media3:media3-exoplayer-hls:${exoplayerVersion}")
         implementation("androidx.media3:media3-exoplayer-dash:${exoplayerVersion}")
@@ -62,7 +63,7 @@ android {
         testImplementation("junit:junit:4.13.2")
         testImplementation("androidx.test:core:1.7.0")
         testImplementation("org.mockito:mockito-core:5.23.0")
-        testImplementation("org.robolectric:robolectric:4.16")
+        testImplementation("org.robolectric:robolectric:4.18.1")
         testImplementation("androidx.media3:media3-test-utils:${exoplayerVersion}")
     }
 

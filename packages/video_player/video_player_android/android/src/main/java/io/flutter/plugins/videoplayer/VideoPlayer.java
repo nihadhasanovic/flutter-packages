@@ -298,6 +298,13 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
 
   @Override
   public void play() {
+    if (Vpm.isEnabled() && exoPlayerEventListener != null) {
+      Vpm.log(
+          "play id="
+              + exoPlayerEventListener.currentFileName()
+              + " pool=-1 frame="
+              + exoPlayerEventListener.hasRenderedFirstFrame());
+    }
     exoPlayer.play();
   }
 

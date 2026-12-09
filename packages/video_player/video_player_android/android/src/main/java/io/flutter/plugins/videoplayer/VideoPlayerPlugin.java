@@ -5,6 +5,7 @@
 package io.flutter.plugins.videoplayer;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
@@ -359,6 +360,12 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
       ResultCompat.success(null, callback);
       return;
     }
+    if (segmentCount > 0 && isDataSaverOn()) {
+      // Data Saver asks apps to use as little data as they can: only the players around the video
+      // on screen load, not the videos further out. Playlists (segmentCount 0) are a few KB each.
+      ResultCompat.success(null, callback);
+      return;
+    }
 
     cancelPreload(uri);
 
@@ -450,6 +457,16 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
                 }
               });
         });
+  }
+
+  /** Whether Android's Data Saver applies to this app now: it is on, and the network is metered. */
+  private boolean isDataSaverOn() {
+    ConnectivityManager connectivity =
+        flutterState.applicationContext.getSystemService(ConnectivityManager.class);
+    return connectivity != null
+        && connectivity.isActiveNetworkMetered()
+        && connectivity.getRestrictBackgroundStatus()
+            == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED;
   }
 
   @OptIn(markerClass = UnstableApi.class)

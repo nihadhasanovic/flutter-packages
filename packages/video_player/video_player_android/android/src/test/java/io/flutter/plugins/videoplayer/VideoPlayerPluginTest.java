@@ -8,6 +8,7 @@ import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
 import android.util.LongSparseArray;
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.plugin.platform.PlatformViewRegistry;
@@ -17,6 +18,8 @@ import io.flutter.plugins.videoplayer.texture.TextureVideoPlayer;
 import io.flutter.view.TextureRegistry;
 import java.lang.reflect.Field;
 import java.util.HashMap;
+import kotlin.Result;
+import kotlin.Unit;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -110,5 +113,40 @@ public class VideoPlayerPluginTest {
       final LongSparseArray<VideoPlayer> videoPlayers = getVideoPlayers();
       assertTrue(videoPlayers.get(ids.getPlayerId()) instanceof TextureVideoPlayer);
     }
+  }
+
+  @Test
+  public void preloadIntoCache_withDataSaverOn_answersWithoutDownloading() {
+    // A metered network, with Data Saver on for this app.
+    final ConnectivityManager connectivity = mock(ConnectivityManager.class);
+    when(connectivity.isActiveNetworkMetered()).thenReturn(true);
+    when(connectivity.getRestrictBackgroundStatus())
+        .thenReturn(ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED);
+    final Context context = mock(Context.class);
+    when(context.getSystemService(ConnectivityManager.class)).thenReturn(connectivity);
+    final FlutterPlugin.FlutterPluginBinding binding = mock(FlutterPlugin.FlutterPluginBinding.class);
+    when(binding.getApplicationContext()).thenReturn(context);
+    when(binding.getTextureRegistry()).thenReturn(mockTextureRegistry);
+    when(binding.getBinaryMessenger())
+        .thenReturn(mock(io.flutter.plugin.common.BinaryMessenger.class));
+    when(binding.getPlatformViewRegistry()).thenReturn(mockPlatformViewRegistry);
+    final VideoPlayerPlugin dataSaverPlugin = new VideoPlayerPlugin();
+    dataSaverPlugin.onAttachedToEngine(binding);
+    dataSaverPlugin.setCacheOptions(new CacheOptionsMessage(true, "/cache", 1L << 30, 1L << 20));
+
+    final Object[] answer = {null};
+    dataSaverPlugin.preloadIntoCache(
+        "https://example.com/video.m3u8",
+        3,
+        new HashMap<>(),
+        (Result<Unit> result) -> {
+          answer[0] = result;
+          return Unit.INSTANCE;
+        });
+
+    // Answered at once and successfully: the mock context has no cache directory, so a download
+    // would have failed or thrown.
+    assertNotNull(answer[0]);
+    assertEquals("Success(null)", answer[0].toString());
   }
 }

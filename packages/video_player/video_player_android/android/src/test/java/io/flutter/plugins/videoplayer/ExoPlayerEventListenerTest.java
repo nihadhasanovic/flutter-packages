@@ -152,7 +152,7 @@ public final class ExoPlayerEventListenerTest {
 
     Shadows.shadowOf(Looper.getMainLooper())
         .idleFor(
-            Duration.ofMillis(ExoPlayerEventListener.DURATION_UNSET_INITIALIZATION_TIMEOUT_MS));
+            Duration.ofMillis(ExoPlayerEventListener.DURATION_UNSET_MAX_WAIT_MS));
 
     assertTrue(eventListener.calledSendInitialized());
   }

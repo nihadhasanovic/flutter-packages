@@ -14,11 +14,10 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
 import androidx.annotation.RequiresApi;
-import androidx.media3.common.MimeTypes;
 import androidx.media3.common.util.Clock;
+import androidx.media3.common.util.ThrowingRunnable;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.decoder.CryptoInfo;
-import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.RenderersFactory;
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter;
 import java.nio.ByteBuffer;
@@ -52,26 +51,11 @@ final class PacedVideoFrames {
   }
 
   /**
-   * Media3's default renderers; from Android 13, with video decoders that hand frames over paced.
-   * Call on the main thread.
+   * The feed's renderers ({@link FeedRenderersFactory}); from Android 13, with video decoders that
+   * hand frames over paced. Call on the main thread.
    */
   static RenderersFactory renderersFactory(Context context) {
-    if (Build.VERSION.SDK_INT < 33) {
-      return new DefaultRenderersFactory(context);
-    }
-    Choreographer choreographer = Choreographer.getInstance();
-    return new DefaultRenderersFactory(context) {
-      @Override
-      protected MediaCodecAdapter.Factory getCodecAdapterFactory() {
-        MediaCodecAdapter.Factory codecs = super.getCodecAdapterFactory();
-        return configuration -> {
-          MediaCodecAdapter codec = codecs.createAdapter(configuration);
-          return MimeTypes.isVideo(configuration.format.sampleMimeType)
-              ? new PacedCodecAdapter(codec, choreographer, Clock.DEFAULT)
-              : codec;
-        };
-      }
-    };
+    return new FeedRenderersFactory(context);
   }
 
   /**
@@ -209,8 +193,13 @@ final class PacedVideoFrames {
     }
 
     @Override
-    public void useInputBuffer(@NonNull Runnable onInputBufferAvailable) {
-      codec.useInputBuffer(onInputBufferAvailable);
+    public <E extends Exception> void useBuffer(@NonNull ThrowingRunnable<E> runnable) throws E {
+      codec.useBuffer(runnable);
+    }
+
+    @Override
+    public void maybeThrowError() {
+      codec.maybeThrowError();
     }
 
     @Nullable

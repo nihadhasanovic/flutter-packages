@@ -46,6 +46,9 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
   private final MethodChannel channel;
   private final List<PooledPlayer> players = new ArrayList<>();
 
+  /** The player last asked to play and not parked since, or -1: kept through a memory trim. */
+  private int focusedPlayer = -1;
+
   FeedPlayerPool(
       @NonNull Context context, @NonNull BinaryMessenger messenger, @NonNull TextureRegistry textures) {
     this.context = context;
@@ -98,10 +101,12 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
         player.prepare(
             call.argument("url"),
             ((Number) call.argument("generation")).longValue(),
-            bufferOptions(call.argument("buffer")));
+            bufferOptions(call.argument("buffer")),
+            Boolean.TRUE.equals(call.argument("mixWithOthers")));
         result.success(null);
         return;
       case "play":
+        focusedPlayer = player.id;
         player.play();
         result.success(null);
         return;
@@ -110,6 +115,7 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
         result.success(null);
         return;
       case "park":
+        if (focusedPlayer == player.id) focusedPlayer = -1;
         player.park();
         result.success(null);
         return;
@@ -190,13 +196,17 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
   }
 
   /**
-   * Gives the hardware decoders back while the app is in the background: they are shared by the
-   * whole system, and every player is paused there anyway.
+   * Gives the hardware decoders back while the app is in the background, as every player is paused
+   * there, except the focused player's: stopped, it started again on a new decoder at the return
+   * and its video moved 610-640 ms after play (Galaxy S26, Xiaomi 13 Lite), against at once when
+   * kept paused at its frame.
    */
   @Override
   public void onTrimMemory(int level) {
     if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
-      for (PooledPlayer player : players) player.stop();
+      for (PooledPlayer player : players) {
+        if (player.id != focusedPlayer || !player.hasFirstFrame()) player.stop();
+      }
     }
   }
 

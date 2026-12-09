@@ -66,6 +66,7 @@ final class PooledPlayer
   private final VpmAnalyticsListener vpm;
   @Nullable private final RoleAwareLoadControl roleAwareLoadControl;
   private final FeedPlayerPool.Options options;
+
   private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
   /** The generation of the prepared video. Main thread. */
@@ -85,10 +86,18 @@ final class PooledPlayer
   private volatile boolean surfaceReplaced;
 
   private long preparedAtMs;
+
+  /** When play() was last called, for the "moving" event; 0 once it is sent. */
+  private volatile long playRequestedNs;
+
+  /** The last frame's presentation time. Playback thread. */
+  private long lastPresentationUs = C.TIME_UNSET;
   private boolean isReady;
   private boolean isStalled;
   private boolean hasFirstFrame;
   @Nullable private String fileName;
+  /** The video's `mixWithOthers` option: its sound never takes audio focus (chat videos). */
+  private boolean mixWithOthers;
 
   PooledPlayer(
       int id,
@@ -137,7 +146,7 @@ final class PooledPlayer
     vpm = new VpmAnalyticsListener("");
     player.addAnalyticsListener(vpm);
     player.addListener(this);
-    player.setVideoFrameMetadataListener(this);
+    player.addVideoFrameMetadataListener(this);
     player.setAudioAttributes(
         new AudioAttributes.Builder().setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
         /* handleAudioFocus= */ true);
@@ -152,10 +161,15 @@ final class PooledPlayer
 
   /**
    * Loads {@code url}, paused: the player decodes and shows its first frame at once. {@code
-   * bufferOptions} are the video's own, as a per-video player gets them.
+   * bufferOptions} and {@code mixWithOthers} are the video's own, as a per-video player gets them.
    */
-  void prepare(@NonNull String url, long generation, @NonNull VideoPlayerBufferOptions bufferOptions) {
+  void prepare(
+      @NonNull String url,
+      long generation,
+      @NonNull VideoPlayerBufferOptions bufferOptions,
+      boolean mixWithOthers) {
     this.generation = generation;
+    this.mixWithOthers = mixWithOthers;
     isReady = false;
     isStalled = false;
     hasFirstFrame = false;
@@ -163,6 +177,7 @@ final class PooledPlayer
     Uri uri = Uri.parse(url);
     fileName = uri.getLastPathSegment();
     vpm.setFile(fileName == null ? "" : fileName);
+    if (Vpm.isEnabled()) Vpm.log("prepare id=" + fileName + " pool=" + id + " gen=" + generation);
     player.setPlayWhenReady(false);
     // The paused-player cap, the cache-aware track selection and the data source follow the video.
     int preloadCapMs = VideoPlayer.resolveLoadControlMs(bufferOptions)[2];
@@ -194,6 +209,14 @@ final class PooledPlayer
   }
 
   void play() {
+    if (Vpm.isEnabled()) {
+      Vpm.log(
+          "play id=" + fileName + " pool=" + id + " frame=" + hasFirstFrame
+              + " state=" + player.getPlaybackState()
+              + " bufMs=" + player.getTotalBufferedDuration()
+              + " vol=" + player.getVolume());
+    }
+    playRequestedNs = System.nanoTime();
     // Stopped in the background to free its decoder.
     if (player.getPlaybackState() == Player.STATE_IDLE) {
       player.prepare();
@@ -202,6 +225,7 @@ final class PooledPlayer
   }
 
   void pause() {
+    if (Vpm.isEnabled()) Vpm.log("pause id=" + fileName + " pool=" + id);
     player.pause();
   }
 
@@ -221,7 +245,12 @@ final class PooledPlayer
   }
 
   void setVolume(double volume) {
-    player.setVolume((float) Math.max(0.0, Math.min(1.0, volume)));
+    float clamped = (float) Math.max(0.0, Math.min(1.0, volume));
+    player.setVolume(clamped);
+    // Muted video never takes audio focus, so it does not stop the user's music; unmuting takes it,
+    // unless the video mixes with other sound, as a per-video player with mixWithOthers does.
+    player.setAudioAttributes(
+        player.getAudioAttributes(), /* handleAudioFocus= */ clamped > 0 && !mixWithOthers);
   }
 
   void setLooping(boolean looping) {
@@ -230,6 +259,10 @@ final class PooledPlayer
 
   long[] position() {
     return new long[] {player.getCurrentPosition(), player.getBufferedPosition()};
+  }
+
+  boolean hasFirstFrame() {
+    return hasFirstFrame;
   }
 
   /** Frees the decoder and the buffered video, as in the background. The next play prepares again. */
@@ -265,11 +298,13 @@ final class PooledPlayer
     }
     if (playbackState == Player.STATE_BUFFERING && hasFirstFrame && player.getPlayWhenReady()) {
       isStalled = true;
+      if (Vpm.isEnabled()) Vpm.log("stall start id=" + fileName + " pool=" + id);
       Map<String, Object> event = event("buffering");
       event.put("value", true);
       events.onEvent(event);
     } else if (playbackState == Player.STATE_READY && isStalled) {
       isStalled = false;
+      if (Vpm.isEnabled()) Vpm.log("stall end id=" + fileName + " pool=" + id);
       Map<String, Object> event = event("buffering");
       event.put("value", false);
       events.onEvent(event);
@@ -277,8 +312,22 @@ final class PooledPlayer
   }
 
   @Override
+  public void onIsPlayingChanged(boolean isPlaying) {
+    if (Vpm.isEnabled()) {
+      Vpm.log(
+          "isPlaying=" + isPlaying + " id=" + fileName + " pool=" + id
+              + " state=" + player.getPlaybackState()
+              + " playWhenReady=" + player.getPlayWhenReady()
+              + " suppressed=" + player.getPlaybackSuppressionReason());
+    }
+  }
+
+  @Override
   public void onPlayerError(@NonNull PlaybackException error) {
-    if (Vpm.isEnabled()) Vpm.log("error code=" + error.errorCode + " msg=" + error.getMessage());
+    if (Vpm.isEnabled()) {
+      Vpm.log(
+          "error code=" + error.errorCode + " msg=" + error.getMessage() + " id=" + fileName + " pool=" + id);
+    }
     Map<String, Object> event = event("error");
     event.put("message", error.getErrorCodeName() + ": " + error.getMessage());
     events.onEvent(event);
@@ -300,6 +349,30 @@ final class PooledPlayer
       long releaseTimeNs,
       @NonNull Format format,
       @Nullable MediaFormat mediaFormat) {
+    long playNs = playRequestedNs;
+    boolean isNewFrame = presentationTimeUs != lastPresentationUs;
+    lastPresentationUs = presentationTimeUs;
+    if (playNs != 0 && isNewFrame) {
+      // The first new frame released after play (a paused player only draws its frame again, as
+      // on a new surface): the video moves when it reaches the surface.
+      playRequestedNs = 0;
+      if (Vpm.isEnabled()) {
+        long onSurfaceNs = releaseTimeNs - PacedVideoFrames.frameLatencyNs();
+        Vpm.log("moving id=" + fileName + " pool=" + id + " sincePlayMs=" + (onSurfaceNs - playNs) / 1_000_000);
+      }
+      // The app holds the other players' loads until the video asked to play moves: a player
+      // making its decoders meanwhile delayed it (play to moving p50/p90 113/210 ms against
+      // 81/111 ms, Xiaomi 13 Lite).
+      long movedGeneration = renderGeneration;
+      if (movedGeneration >= 0) {
+        mainHandler.post(
+            () -> {
+              Map<String, Object> event = event("moving");
+              event.put("generation", movedGeneration);
+              events.onEvent(event);
+            });
+      }
+    }
     long shown = renderGeneration;
     if (shown < 0 || (shown == reportedGeneration && !surfaceReplaced)) return;
     reportedGeneration = shown;

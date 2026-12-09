@@ -273,6 +273,11 @@ public abstract class ExoPlayerEventListener implements Player.Listener {
     events.onVideoSizeChanged(videoSize.width, videoSize.height, bitrate);
   }
 
+  /** Whether the first frame was rendered, for diagnostic logs. */
+  boolean hasRenderedFirstFrame() {
+    return firstFrameSent;
+  }
+
   /** The last path segment of the current media item's URI, for diagnostic logs. */
   @NonNull
   String currentFileName() {
