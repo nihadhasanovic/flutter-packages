@@ -49,6 +49,12 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
   /** The player last asked to play and not parked since, or -1: kept through a memory trim. */
   private int focusedPlayer = -1;
 
+  /**
+   * The generation the first player loaded with the pool's creation, until Dart's own prepare of
+   * it arrives (skipped), or -1.
+   */
+  private long loadedWithCreate = -1;
+
   FeedPlayerPool(
       @NonNull Context context, @NonNull BinaryMessenger messenger, @NonNull TextureRegistry textures) {
     this.context = context;
@@ -98,11 +104,12 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
     }
     switch (call.method) {
       case "prepare":
-        player.prepare(
-            call.argument("url"),
-            ((Number) call.argument("generation")).longValue(),
-            bufferOptions(call.argument("buffer")),
-            Boolean.TRUE.equals(call.argument("mixWithOthers")));
+        Map<String, Object> load = call.arguments();
+        if (player.id == 0 && generation(load) == loadedWithCreate) {
+          loadedWithCreate = -1;
+        } else {
+          prepare(player, load);
+        }
         result.success(null);
         return;
       case "play":
@@ -143,8 +150,14 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
     }
   }
 
-  /** Creates the players once and returns their texture ids, in pool order. */
+  /**
+   * Creates the players once and returns their texture ids, in pool order. The first player loads
+   * the video that comes with the call, if any: sent on its own after this call's reply, a launch's
+   * first video waited 550-620 ms behind the launch's Dart work on the main thread (Xiaomi 13 Lite).
+   */
   private List<Long> create(MethodCall call) {
+    Map<String, Object> firstLoad = call.argument("prepare");
+    loadedWithCreate = firstLoad == null ? -1 : generation(firstLoad);
     if (players.isEmpty()) {
       Options options = new Options();
       options.maxCacheBytes = ((Number) call.argument("maxCacheBytes")).longValue();
@@ -163,11 +176,29 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
                 textures.createSurfaceProducer(),
                 options,
                 event -> channel.invokeMethod("event", event)));
+        // It loads while the other players are created.
+        if (id == 0 && firstLoad != null) prepare(players.get(0), firstLoad);
       }
+    } else if (firstLoad != null) {
+      // Dart's pool made again (a hot restart).
+      prepare(players.get(0), firstLoad);
     }
     List<Long> ids = new ArrayList<>(players.size());
     for (PooledPlayer player : players) ids.add(player.textureId());
     return ids;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void prepare(@NonNull PooledPlayer player, @NonNull Map<String, Object> load) {
+    player.prepare(
+        (String) load.get("url"),
+        generation(load),
+        bufferOptions((Map<String, Object>) load.get("buffer")),
+        Boolean.TRUE.equals(load.get("mixWithOthers")));
+  }
+
+  private static long generation(@NonNull Map<String, Object> load) {
+    return ((Number) load.get("generation")).longValue();
   }
 
   @NonNull
