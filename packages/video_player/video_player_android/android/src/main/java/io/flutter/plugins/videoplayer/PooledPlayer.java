@@ -221,6 +221,10 @@ final class PooledPlayer
     if (player.getPlaybackState() == Player.STATE_IDLE) {
       player.prepare();
     }
+    // Played to its end (not looping): plays again from the start, as video_player's play does.
+    if (player.getPlaybackState() == Player.STATE_ENDED) {
+      player.seekToDefaultPosition();
+    }
     player.play();
   }
 
@@ -295,6 +299,11 @@ final class PooledPlayer
       }
       event.put("rotation", rotation);
       events.onEvent(event);
+    }
+    if (playbackState == Player.STATE_ENDED) {
+      // Not looping, the video played to its end: the texture players' "completed".
+      if (Vpm.isEnabled()) Vpm.log("completed id=" + fileName + " pool=" + id);
+      events.onEvent(event("completed"));
     }
     if (playbackState == Player.STATE_BUFFERING && hasFirstFrame && player.getPlayWhenReady()) {
       isStalled = true;
