@@ -3270,6 +3270,229 @@ void main() {
         ]),
       ).called(1);
     });
+
+    test('setDescriptionWhileRecording rotates the preview once the new camera records', () async {
+      final camera = AndroidCameraCameraX();
+      final mockRecording = MockRecording();
+      final mockPendingRecording = MockPendingRecording();
+      final mockRecorder = MockRecorder();
+
+      const testSensorOrientation = 90;
+      const testBackCameraDescription = CameraDescription(
+        name: '0',
+        lensDirection: CameraLensDirection.back,
+        sensorOrientation: testSensorOrientation,
+      );
+      const testFrontCameraDescription = CameraDescription(
+        name: '1',
+        lensDirection: CameraLensDirection.front,
+        sensorOrientation: 270,
+      );
+
+      // Mock/Detached objects for (typically attached) objects created by
+      // createCamera.
+      final mockProcessCameraProvider = MockProcessCameraProvider();
+      final mockPreview = MockPreview();
+      final mockCamera = MockCamera();
+      final newMockCamera = MockCamera();
+      final mockLiveCameraState = MockLiveCameraState();
+      final newMockLiveCameraState = MockLiveCameraState();
+      final mockCameraInfo = MockCameraInfo();
+      final mockCameraControl = MockCameraControl();
+      final mockImageCapture = MockImageCapture();
+      final mockImageAnalysis = MockImageAnalysis();
+      final mockVideoCapture = MockVideoCapture();
+      final mockBackCameraSelector = MockCameraSelector();
+      final mockFrontCameraSelector = MockCameraSelector();
+      final mockFrontCameraInfo = MockCameraInfo();
+      final mockBackCameraInfo = MockCameraInfo();
+      final mockCameraCharacteristicsKey = MockCameraCharacteristicsKey();
+
+      const outputPath = 'file/output.mp4';
+
+      PigeonOverrides.preview_new =
+          ({
+            ResolutionSelector? resolutionSelector,
+            int? targetRotation,
+            CameraIntegerRange? targetFpsRange,
+          }) {
+            when(mockPreview.setSurfaceProvider(any)).thenAnswer((_) async => 19);
+            final testResolutionInfo = ResolutionInfo.pigeon_detached(resolution: MockCameraSize());
+            when(
+              mockPreview.surfaceProducerHandlesCropAndRotation(),
+            ).thenAnswer((_) async => false);
+            when(mockPreview.resolutionSelector).thenReturn(resolutionSelector);
+            when(mockPreview.getResolutionInfo()).thenAnswer((_) async => testResolutionInfo);
+            return mockPreview;
+          };
+      PigeonOverrides.imageCapture_new =
+          ({
+            CameraXFlashMode? flashMode,
+            ResolutionSelector? resolutionSelector,
+            int? targetRotation,
+            int? jpegQuality,
+          }) {
+            return mockImageCapture;
+          };
+      PigeonOverrides.recorder_new =
+          ({int? aspectRatio, QualitySelector? qualitySelector, int? targetVideoEncodingBitRate}) {
+            when(
+              mockRecorder.prepareRecording(outputPath),
+            ).thenAnswer((_) async => mockPendingRecording);
+            return mockRecorder;
+          };
+      PigeonOverrides.videoCapture_withOutput =
+          ({required VideoOutput videoOutput, CameraIntegerRange? targetFpsRange}) {
+            return mockVideoCapture;
+          };
+      PigeonOverrides.imageAnalysis_new =
+          ({
+            int? outputImageFormat,
+            ResolutionSelector? resolutionSelector,
+            int? targetRotation,
+            CameraIntegerRange? targetFpsRange,
+          }) {
+            return mockImageAnalysis;
+          };
+      PigeonOverrides.cameraSelector_new =
+          ({LensFacing? requireLensFacing, dynamic cameraInfoForFilter}) {
+            if (cameraInfoForFilter == mockFrontCameraInfo) {
+              return mockFrontCameraSelector;
+            }
+            return mockBackCameraSelector;
+          };
+      PigeonOverrides.deviceOrientationManager_new =
+          ({required void Function(DeviceOrientationManager, String) onDeviceOrientationChanged}) {
+            final manager = MockDeviceOrientationManager();
+            when(manager.getUiOrientation()).thenAnswer((_) async {
+              return 'PORTRAIT_UP';
+            });
+            return manager;
+          };
+      PigeonOverrides.camera2CameraInfo_from = ({required dynamic cameraInfo}) {
+        final camera2cameraInfo = MockCamera2CameraInfo();
+        var cameraId = '';
+        if (cameraInfo == mockBackCameraInfo) {
+          cameraId = '0';
+        } else if (cameraInfo == mockFrontCameraInfo) {
+          cameraId = '1';
+        }
+        when(camera2cameraInfo.getCameraId()).thenAnswer((_) async => cameraId);
+        when(
+          camera2cameraInfo.getCameraCharacteristic(any),
+        ).thenAnswer((_) async => InfoSupportedHardwareLevel.limited);
+        return camera2cameraInfo;
+      };
+      PigeonOverrides.cameraCharacteristics_sensorOrientation = mockCameraCharacteristicsKey;
+      GenericsPigeonOverrides.observerNew =
+          <T>({required void Function(Observer<T>, T) onChanged}) {
+            return Observer<T>.detached(onChanged: onChanged);
+          };
+      PigeonOverrides.systemServicesManager_new =
+          ({required void Function(SystemServicesManager, String) onCameraError}) {
+            final mockSystemServicesManager = MockSystemServicesManager();
+            when(
+              mockSystemServicesManager.getTempFilePath(camera.videoPrefix, '.mp4'),
+            ).thenAnswer((_) async => outputPath);
+            return mockSystemServicesManager;
+          };
+      PigeonOverrides.videoRecordEventListener_new =
+          ({required void Function(VideoRecordEventListener, VideoRecordEvent) onEvent}) {
+            return VideoRecordEventListener.pigeon_detached(onEvent: onEvent);
+          };
+      PigeonOverrides.cameraCharacteristics_infoSupportedHardwareLevel =
+          MockCameraCharacteristicsKey();
+
+      // mock functions
+      when(
+        mockProcessCameraProvider.getAvailableCameraInfos(),
+      ).thenAnswer((_) async => <MockCameraInfo>[mockBackCameraInfo, mockFrontCameraInfo]);
+      when(mockProcessCameraProvider.bindToLifecycle(any, any)).thenAnswer((_) async => mockCamera);
+
+      camera.processCameraProvider = mockProcessCameraProvider;
+      camera.liveCameraState = mockLiveCameraState;
+      camera.enableRecordingAudio = false;
+      when(
+        mockPendingRecording.withAudioEnabled(any),
+      ).thenAnswer((_) async => mockPendingRecording);
+      when(
+        mockPendingRecording.asPersistentRecording(),
+      ).thenAnswer((_) async => mockPendingRecording);
+      when(mockPendingRecording.start(any)).thenAnswer((_) async => mockRecording);
+      when(camera.processCameraProvider!.isBound(mockImageCapture)).thenAnswer((_) async => true);
+      when(camera.processCameraProvider!.isBound(mockImageAnalysis)).thenAnswer((_) async => true);
+      when(mockCamera.getCameraInfo()).thenAnswer((_) async => mockCameraInfo);
+      when(mockCamera.cameraControl).thenAnswer((_) => mockCameraControl);
+      when(
+        camera.processCameraProvider?.bindToLifecycle(mockFrontCameraSelector, <UseCase>[
+          mockVideoCapture,
+          mockPreview,
+          mockImageCapture,
+          mockImageAnalysis,
+        ]),
+      ).thenAnswer((_) async => newMockCamera);
+      when(newMockCamera.getCameraInfo()).thenAnswer((_) async => mockCameraInfo);
+      when(newMockCamera.cameraControl).thenReturn(mockCameraControl);
+      when(mockCameraInfo.getCameraState()).thenAnswer((_) async => newMockLiveCameraState);
+
+      // Simulate video recording being started so startVideoRecording completes.
+      AndroidCameraCameraX.videoRecordingEventStreamController.add(
+        VideoRecordEventStart.pigeon_detached(),
+      );
+
+      await camera.availableCameras();
+
+      final int flutterSurfaceTextureId = await camera.createCameraWithSettings(
+        testBackCameraDescription,
+        const MediaSettings(enableAudio: true),
+      );
+      await camera.initializeCamera(flutterSurfaceTextureId);
+
+      await camera.startVideoCapturing(VideoCaptureOptions(flutterSurfaceTextureId));
+
+      // The old camera's frames keep their rotation until the new camera records.
+      clearInteractions(newMockLiveCameraState);
+      var switchedToFront = false;
+      final Future<void> switchingToFront = camera
+          .setDescriptionWhileRecording(testFrontCameraDescription)
+          .whenComplete(() => switchedToFront = true);
+      await untilCalled(newMockLiveCameraState.observe(any));
+      final observer =
+          verify(newMockLiveCameraState.observe(captureAny)).captured.single as Observer<dynamic>;
+      observer.onChanged(observer, CameraState.pigeon_detached(type: CameraStateType.opening));
+      await Future<void>.delayed(Duration.zero);
+      expect(switchedToFront, isFalse);
+      expect(camera.cameraIsFrontFacing, isFalse);
+      expect(camera.sensorOrientationDegrees, testSensorOrientation);
+
+      observer.onChanged(observer, CameraState.pigeon_detached(type: CameraStateType.open));
+      await Future<void>.delayed(Duration.zero);
+      expect(switchedToFront, isFalse);
+      expect(camera.cameraIsFrontFacing, isFalse);
+
+      // The recorder sends a status event for each recorded frame.
+      AndroidCameraCameraX.videoRecordingEventStreamController.add(
+        VideoRecordEvent.pigeon_detached(),
+      );
+      await switchingToFront;
+      expect(camera.cameraIsFrontFacing, isTrue);
+      expect(camera.sensorOrientationDegrees, 270);
+
+      // A camera that never opens or records does not block the switch.
+      clearInteractions(newMockLiveCameraState);
+      var switchedToBack = false;
+      final Future<void> switchingToBack = camera
+          .setDescriptionWhileRecording(testBackCameraDescription)
+          .whenComplete(() => switchedToBack = true);
+      await untilCalled(newMockLiveCameraState.observe(any));
+      await Future<void>.delayed(Duration.zero);
+      expect(switchedToBack, isFalse);
+      expect(camera.cameraIsFrontFacing, isTrue);
+
+      await switchingToBack;
+      expect(camera.cameraIsFrontFacing, isFalse);
+      expect(camera.sensorOrientationDegrees, testSensorOrientation);
+    });
   });
 
   test('takePicture binds ImageCapture to lifecycle and makes call to take a picture', () async {

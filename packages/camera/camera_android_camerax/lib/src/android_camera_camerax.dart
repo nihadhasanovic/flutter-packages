@@ -45,6 +45,10 @@ class AndroidCameraCameraX extends CameraPlatform {
   /// [camera] instance.
   LiveData<CameraState>? liveCameraState;
 
+  /// Completes once the camera that [setDescriptionWhileRecording] switched to
+  /// reports that it is open.
+  Completer<void>? _switchedCameraOpened;
+
   /// The [Preview] instance that can be configured to present a live camera preview.
   @visibleForTesting
   Preview? preview;
@@ -958,7 +962,6 @@ class AndroidCameraCameraX extends CameraPlatform {
     final LensFacing cameraSelectorLensDirection = _getCameraSelectorLensDirection(
       description.lensDirection,
     );
-    cameraIsFrontFacing = cameraSelectorLensDirection == LensFacing.front;
     cameraSelector = CameraSelector(cameraInfoForFilter: chosenCameraInfo);
 
     // Unbind all use cases and rebind to new CameraSelector
@@ -975,10 +978,32 @@ class AndroidCameraCameraX extends CameraPlatform {
     await processCameraProvider?.unbindAll();
     camera = await processCameraProvider?.bindToLifecycle(cameraSelector!, useCases);
 
-    // Retrieve info required for correcting the rotation of the camera preview
-    sensorOrientationDegrees = description.sensorOrientation.toDouble();
+    // The preview shows the old camera's frames until the new camera opens.
+    // Its rotation is only applied then, so those frames are not drawn
+    // upside down or mirrored. The timeout keeps a camera that never opens
+    // from blocking the switch.
+    final switchedCameraOpened = Completer<void>();
+    _switchedCameraOpened = switchedCameraOpened;
+    try {
+      await _updateCameraInfoAndLiveCameraState(_flutterSurfaceTextureId);
+      await switchedCameraOpened.future.timeout(const Duration(seconds: 2), onTimeout: () {});
 
-    await _updateCameraInfoAndLiveCameraState(_flutterSurfaceTextureId);
+      // The switch ends with the new camera's first recorded frame: the
+      // recorder sends a status event for each one. Before that, CameraX
+      // 1.6.2 (still 1.7.0) crashes the app if the recording is stopped, as
+      // its new video encoder may not be set up yet.
+      await videoRecordingEventStreamController.stream
+          .firstWhere((VideoRecordEvent event) => event is! VideoRecordEventStart)
+          .timeout(const Duration(seconds: 2));
+    } on TimeoutException {
+      // A camera that records no frame does not block the switch either.
+    } finally {
+      _switchedCameraOpened = null;
+
+      // Retrieve info required for correcting the rotation of the camera preview
+      cameraIsFrontFacing = cameraSelectorLensDirection == LensFacing.front;
+      sensorOrientationDegrees = description.sensorOrientation.toDouble();
+    }
   }
 
   /// Resume the paused preview for the camera with ID [cameraId].
@@ -1461,6 +1486,8 @@ class AndroidCameraCameraX extends CameraPlatform {
 
   /// Creates [Observer] of the [CameraState] that will:
   ///
+  ///  * Complete [_switchedCameraOpened] if the [CameraState] indicates that
+  ///    the camera is open.
   ///  * Send a [CameraClosingEvent] if the [CameraState] indicates that the
   ///    camera has begun to close.
   ///  * Send a [CameraErrorEvent] if the [CameraState] indicates that the
@@ -1470,6 +1497,12 @@ class AndroidCameraCameraX extends CameraPlatform {
 
     // Callback method used to implement the behavior described above:
     void onChanged(CameraState state) {
+      if (state.type == CameraStateType.open) {
+        final Completer<void>? switchedCameraOpened = weakThis.target?._switchedCameraOpened;
+        if (switchedCameraOpened != null && !switchedCameraOpened.isCompleted) {
+          switchedCameraOpened.complete();
+        }
+      }
       if (state.type == CameraStateType.closing) {
         weakThis.target!.cameraEventStreamController.add(CameraClosingEvent(cameraId));
       }
