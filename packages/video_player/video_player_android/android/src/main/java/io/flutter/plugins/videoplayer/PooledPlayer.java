@@ -269,6 +269,11 @@ final class PooledPlayer
     return hasFirstFrame;
   }
 
+  /** Playing with its sound on: pausing it stops the sound. */
+  boolean isPlayingWithSound() {
+    return player.getPlayWhenReady() && player.getVolume() > 0;
+  }
+
   /** Frees the decoder and the buffered video, as in the background. The next play prepares again. */
   void stop() {
     player.stop();

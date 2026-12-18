@@ -45,6 +45,7 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
   private final TextureRegistry textures;
   private final MethodChannel channel;
   private final List<PooledPlayer> players = new ArrayList<>();
+  private final AudioOutputWarmer audioOutput = new AudioOutputWarmer();
 
   /** The player last asked to play and not parked since, or -1: kept through a memory trim. */
   private int focusedPlayer = -1;
@@ -67,6 +68,7 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
   void dispose() {
     channel.setMethodCallHandler(null);
     context.unregisterComponentCallbacks(this);
+    audioOutput.dispose();
     releasePlayers();
   }
 
@@ -118,11 +120,13 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
         result.success(null);
         return;
       case "pause":
+        if (player.isPlayingWithSound()) audioOutput.keepAwake();
         player.pause();
         result.success(null);
         return;
       case "park":
         if (focusedPlayer == player.id) focusedPlayer = -1;
+        if (player.isPlayingWithSound()) audioOutput.keepAwake();
         player.park();
         result.success(null);
         return;
@@ -131,7 +135,10 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
         result.success(null);
         return;
       case "setVolume":
-        player.setVolume(((Number) call.argument("volume")).doubleValue());
+        double volume = ((Number) call.argument("volume")).doubleValue();
+        // A video loaded with its sound is about to play, or plays.
+        if (volume > 0) audioOutput.keepAwake();
+        player.setVolume(volume);
         result.success(null);
         return;
       case "setLooping":
@@ -234,6 +241,8 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
    */
   @Override
   public void onTrimMemory(int level) {
+    // Off the screen, nothing is about to play.
+    if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) audioOutput.stop();
     if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
       for (PooledPlayer player : players) {
         if (player.id != focusedPlayer || !player.hasFirstFrame()) player.stop();
