@@ -94,7 +94,8 @@ class CustomTransferListener implements TransferListener {
             return;
         }
 
-        // Only .ts segments are tracked; manifests/keys are ignored by CachedSegmentIndex.
-        CachedSegmentIndex.record(context, filename, callback, customLogger);
+        // Only .ts segments are tracked; manifests/keys are ignored by CachedSegmentIndex. The
+        // whole path: some segments' video id is in their folders, not their file name.
+        CachedSegmentIndex.record(context, uri.getPath(), callback, customLogger);
     }
 }

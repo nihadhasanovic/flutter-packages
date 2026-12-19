@@ -184,7 +184,7 @@ final class ExactHlsSegmentDownloader implements Downloader {
       // ABR at playback time knows this variant's segments are available.
       String fileName = dataSpec.uri.getLastPathSegment();
       if (fileName != null && fileName.endsWith(".ts")) {
-        CachedSegmentIndex.record(context, fileName);
+        CachedSegmentIndex.record(context, dataSpec.uri.getPath());
       }
     }
   }

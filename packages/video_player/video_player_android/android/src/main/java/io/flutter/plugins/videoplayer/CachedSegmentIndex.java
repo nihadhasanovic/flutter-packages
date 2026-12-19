@@ -38,6 +38,13 @@ final class CachedSegmentIndex {
   private static final Pattern SEGMENT_PATTERN =
       Pattern.compile("([a-f0-9\\-]+)_([0-9]+)_([0-9]+)\\.ts");
 
+  /**
+   * A segment in its rendition's folder, {@code <videoId>/540p/00001.ts}: the layout of the
+   * backend's ffmpeg transcoder, whose file names name no video.
+   */
+  private static final Pattern RENDITION_FOLDER_SEGMENT_PATTERN =
+      Pattern.compile("(?:.*/)?([a-f0-9\\-]+)/([0-9]+)p/([0-9]+)\\.ts");
+
   private static final ExecutorService executor =
       Executors.newSingleThreadExecutor(
           runnable -> {
@@ -48,7 +55,10 @@ final class CachedSegmentIndex {
 
   private CachedSegmentIndex() {}
 
-  /** Records {@code segmentFileName} (e.g. {@code <uuid>_720_00003.ts}) asynchronously. */
+  /**
+   * Records {@code segmentFileName}, a segment's URL path (e.g. {@code .../<uuid>_720_00003.ts}
+   * or {@code .../<uuid>/720p/00003.ts}), asynchronously.
+   */
   static void record(@NonNull Context context, @NonNull String segmentFileName) {
     record(context, segmentFileName, null, null);
   }
@@ -79,13 +89,19 @@ final class CachedSegmentIndex {
         });
   }
 
-  /** Splits a segment file name into {videoId, variantLabel, segmentNumber}, or null. */
+  /**
+   * Splits a segment's URL path, or its file name, into {videoId, variantLabel, segmentNumber},
+   * or null.
+   */
   @VisibleForTesting
   @Nullable
-  static String[] parseSegmentFileName(@NonNull String fileName) {
-    Matcher matcher = SEGMENT_PATTERN.matcher(fileName);
+  static String[] parseSegmentFileName(@NonNull String path) {
+    Matcher matcher = SEGMENT_PATTERN.matcher(path.substring(path.lastIndexOf('/') + 1));
     if (!matcher.matches()) {
-      return null;
+      matcher = RENDITION_FOLDER_SEGMENT_PATTERN.matcher(path);
+      if (!matcher.matches()) {
+        return null;
+      }
     }
     return new String[] {matcher.group(1), matcher.group(2), matcher.group(3)};
   }
