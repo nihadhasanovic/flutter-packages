@@ -13,6 +13,7 @@ import android.util.LongSparseArray;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
+import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
@@ -57,6 +58,24 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
   @UnstableApi
   private final Map<String, Downloader> preloadDownloadersByUri = new ConcurrentHashMap<>();
 
+  /**
+   * How long a canceled preload goes on in case its video's player prepares: Dart cancels a
+   * video's preload as it gives the video a player, whose prepare follows in the same frame.
+   */
+  static final long HAND_OFF_MS = 100;
+
+  /**
+   * The size of the cache files a segment prefetch writes. The cache lets a reader read only the
+   * files a writer has finished, and blocks it on the rest until that writer stops: a player that
+   * prepares while its video's first segment is still being prefetched starts on the files already
+   * written instead of waiting for the whole segment (up to ~1.2 MB). 256 KB holds ~0.5 s of the
+   * 720p rendition, the buffer a start needs; each file is a row in the cache's database.
+   */
+  @VisibleForTesting static final long PREFETCH_FRAGMENT_BYTES = 256 * 1024;
+
+  /** Canceled preloads within {@link #HAND_OFF_MS}, by URI. Main thread. */
+  private final Map<String, Downloader> handOffs = new ConcurrentHashMap<>();
+
   private final ExecutorService preloadExecutor = Executors.newFixedThreadPool(2);
   // Playlist-only prefetches (segmentCount 0) run apart, so a run of them never queues ahead of
   // the segment prefetches of the videos next in line.
@@ -90,7 +109,8 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
         new FeedPlayerPool(
             binding.getApplicationContext(),
             binding.getBinaryMessenger(),
-            binding.getTextureRegistry());
+            binding.getTextureRegistry(),
+            this::handOffPreload);
 
     // Housekeeping for the per-video cached-segment metadata files (runs off the main thread).
     CachedSegmentIndex.scheduleCleanup(binding.getApplicationContext());
@@ -146,6 +166,10 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
       downloader.cancel();
     }
     preloadDownloadersByUri.clear();
+    for (Downloader downloader : handOffs.values()) {
+      downloader.cancel();
+    }
+    handOffs.clear();
     preloadExecutor.shutdownNow();
     playlistExecutor.shutdownNow();
   }
@@ -361,6 +385,11 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
       return;
     }
     cancelPreload(uri);
+    // Not kept for a player: the new download writes the same cache.
+    Downloader previous = handOffs.remove(uri);
+    if (previous != null) {
+      previous.cancel();
+    }
 
     DefaultHttpDataSource.Factory httpDataSourceFactory = new DefaultHttpDataSource.Factory();
     httpDataSourceFactory.setUserAgent("ExoPlayer");
@@ -404,17 +433,9 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
                 sharedOptions.cacheDirectory)
             .simpleCache;
 
-    // No explicit CacheKeyFactory - defaults to URI-based keys, same as
-    // CacheDataSourceFactory.createDataSource() (which also passes a null factory), so preload
-    // and playback resolve to identical cache keys.
     CacheDataSource.Factory cacheDataSourceFactory =
-        new CacheDataSource.Factory()
-            .setCache(simpleCache)
-            .setUpstreamDataSourceFactory(CountingDataSource.wrap(httpDataSourceFactory))
-            .setCacheWriteDataSinkFactory(
-                new CacheDataSink.Factory()
-                    .setCache(simpleCache)
-                    .setFragmentSize(sharedOptions.maxFileBytes));
+        prefetchCacheDataSourceFactory(
+            simpleCache, CountingDataSource.wrap(httpDataSourceFactory));
 
     Downloader downloader =
         new ExactHlsSegmentDownloader(
@@ -471,7 +492,45 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
   @Override
   public void cancelPreload(@NonNull String uri) {
     Downloader downloader = preloadDownloadersByUri.remove(uri);
-    if (downloader != null) {
+    if (downloader == null) {
+      return;
+    }
+    // Kept going for HAND_OFF_MS: if the video's player prepares meanwhile it takes the download
+    // over (handOffPreload), else it stops.
+    handOffs.put(uri, downloader);
+    mainThreadHandler.postDelayed(
+        () -> {
+          if (handOffs.remove(uri, downloader)) {
+            downloader.cancel();
+          }
+        },
+        HAND_OFF_MS);
+  }
+
+  /**
+   * The cache source a segment prefetch writes through, in {@link #PREFETCH_FRAGMENT_BYTES} files.
+   * No explicit CacheKeyFactory - defaults to URI-based keys, same as
+   * CacheDataSourceFactory.createDataSource() (which also passes a null factory), so preload and
+   * playback resolve to identical cache keys.
+   */
+  @VisibleForTesting
+  @OptIn(markerClass = UnstableApi.class)
+  static CacheDataSource.Factory prefetchCacheDataSourceFactory(
+      @NonNull SimpleCache cache, @NonNull DataSource.Factory network) {
+    return new CacheDataSource.Factory()
+        .setCache(cache)
+        .setUpstreamDataSourceFactory(network)
+        .setCacheWriteDataSinkFactory(
+            new CacheDataSink.Factory().setCache(cache).setFragmentSize(PREFETCH_FRAGMENT_BYTES));
+  }
+
+  /** A pooled player prepares {@code uri}: its canceled preload, if any, goes on for it. */
+  @VisibleForTesting
+  void handOffPreload(@NonNull String uri) {
+    Downloader downloader = handOffs.remove(uri);
+    if (downloader instanceof ExactHlsSegmentDownloader) {
+      ((ExactHlsSegmentDownloader) downloader).handOff();
+    } else if (downloader != null) {
       downloader.cancel();
     }
   }

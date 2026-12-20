@@ -135,7 +135,7 @@ final class NetworkPriority {
       if (elapsedMsSince(start) >= MAX_PRELOAD_WAIT_MS) {
         break;
       }
-      Thread.sleep(SAMPLE_INTERVAL_MS);
+      canceled.pause(SAMPLE_INTERVAL_MS);
     }
     return elapsedMsSince(start);
   }
@@ -166,6 +166,11 @@ final class NetworkPriority {
 
   interface Canceled {
     boolean isCanceled();
+
+    /** Waits between two looks at the players; a waiter that can be woken returns early. */
+    default void pause(long ms) throws InterruptedException {
+      Thread.sleep(ms);
+    }
   }
 
   @MainThread

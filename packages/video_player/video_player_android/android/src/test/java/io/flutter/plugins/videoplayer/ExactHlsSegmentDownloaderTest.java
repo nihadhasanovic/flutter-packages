@@ -1,18 +1,55 @@
 package io.flutter.plugins.videoplayer;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import android.net.Uri;
 import androidx.media3.datasource.DataSpec;
+import androidx.media3.datasource.cache.CacheDataSource;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Consumer;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
 
 @RunWith(RobolectricTestRunner.class)
 public final class ExactHlsSegmentDownloaderTest {
+  @Test
+  public void aHandOffWakesADownloadWaitingForThePlayers() throws Exception {
+    assertWokenBy(ExactHlsSegmentDownloader::handOff);
+  }
+
+  @Test
+  public void aCancelWakesADownloadWaitingForThePlayers() throws Exception {
+    assertWokenBy(ExactHlsSegmentDownloader::cancel);
+  }
+
+  private static void assertWokenBy(Consumer<ExactHlsSegmentDownloader> wake) throws Exception {
+    NetworkPriority.setForegroundStarvedForTest(true);
+    try {
+      ExactHlsSegmentDownloader downloader =
+          new ExactHlsSegmentDownloader(
+              RuntimeEnvironment.getApplication(),
+              new CacheDataSource.Factory(),
+              "https://cdn.example/abc.m3u8",
+              1);
+      Thread waiting = new Thread(downloader::waitForPlayers);
+      waiting.start();
+      Thread.sleep(30); // within its first pause of NetworkPriority.SAMPLE_INTERVAL_MS
+      long start = System.nanoTime();
+      wake.accept(downloader);
+      waiting.join(1000);
+      long ms = (System.nanoTime() - start) / 1_000_000;
+      assertFalse(waiting.isAlive());
+      assertTrue("woke " + ms + " ms later", ms < 60);
+    } finally {
+      NetworkPriority.setForegroundStarvedForTest(false);
+    }
+  }
+
   @Test
   public void cachesEveryOtherMediaPlaylistWithoutFeedingTheBandwidthMeter() {
     Uri v720 = Uri.parse("https://cdn.example/abc_720.m3u8");

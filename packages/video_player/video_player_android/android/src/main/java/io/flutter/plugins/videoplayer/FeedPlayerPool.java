@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * The feeds' players: a few {@link PooledPlayer}s kept for the app's life, each with its own
@@ -43,6 +44,8 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
 
   private final Context context;
   private final TextureRegistry textures;
+  /** Told each URL a player is about to load, so a canceled preload of it can go on for it. */
+  private final Consumer<String> beforePrepare;
   private final MethodChannel channel;
   private final List<PooledPlayer> players = new ArrayList<>();
   private final AudioOutputWarmer audioOutput = new AudioOutputWarmer();
@@ -57,9 +60,13 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
   private long loadedWithCreate = -1;
 
   FeedPlayerPool(
-      @NonNull Context context, @NonNull BinaryMessenger messenger, @NonNull TextureRegistry textures) {
+      @NonNull Context context,
+      @NonNull BinaryMessenger messenger,
+      @NonNull TextureRegistry textures,
+      @NonNull Consumer<String> beforePrepare) {
     this.context = context;
     this.textures = textures;
+    this.beforePrepare = beforePrepare;
     channel = new MethodChannel(messenger, CHANNEL);
     channel.setMethodCallHandler(this);
     context.registerComponentCallbacks(this);
@@ -196,9 +203,11 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
   }
 
   @SuppressWarnings("unchecked")
-  private static void prepare(@NonNull PooledPlayer player, @NonNull Map<String, Object> load) {
+  private void prepare(@NonNull PooledPlayer player, @NonNull Map<String, Object> load) {
+    String url = (String) load.get("url");
+    beforePrepare.accept(url);
     player.prepare(
-        (String) load.get("url"),
+        url,
         generation(load),
         bufferOptions((Map<String, Object>) load.get("buffer")),
         Boolean.TRUE.equals(load.get("mixWithOthers")));

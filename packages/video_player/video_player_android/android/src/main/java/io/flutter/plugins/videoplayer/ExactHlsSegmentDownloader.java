@@ -62,7 +62,10 @@ final class ExactHlsSegmentDownloader implements Downloader {
   private final int segmentCount;
 
   private volatile boolean canceled;
+  private volatile boolean handedOff;
   @Nullable private volatile CacheWriter currentWriter;
+  /** Wakes a download waiting for the players when it is canceled or handed off. */
+  private final Object waitSignal = new Object();
 
   ExactHlsSegmentDownloader(
       Context context,
@@ -90,7 +93,8 @@ final class ExactHlsSegmentDownloader implements Downloader {
             "prefetch end file=" + playlistUri.getLastPathSegment()
                 + " ms=" + (SystemClock.elapsedRealtime() - startMs)
                 + " yielded=" + yieldedMs
-                + " canceled=" + (canceled ? 1 : 0));
+                + " canceled=" + (canceled ? 1 : 0)
+                + " handedOff=" + (handedOff ? 1 : 0));
       }
     }
   }
@@ -192,9 +196,26 @@ final class ExactHlsSegmentDownloader implements Downloader {
   /** Total time this download waited for the video on screen, for the VPM log. */
   private long yieldedMs;
 
-  private void waitForPlayers() {
+  @VisibleForTesting
+  void waitForPlayers() {
     try {
-      long waited = NetworkPriority.awaitPlayers(() -> canceled);
+      long waited =
+          NetworkPriority.awaitPlayers(
+              new NetworkPriority.Canceled() {
+                @Override
+                public boolean isCanceled() {
+                  return canceled || handedOff;
+                }
+
+                @Override
+                public void pause(long ms) throws InterruptedException {
+                  synchronized (waitSignal) {
+                    if (!canceled && !handedOff) {
+                      waitSignal.wait(ms);
+                    }
+                  }
+                }
+              });
       if (waited > 0) {
         yieldedMs += waited;
       }
@@ -209,6 +230,24 @@ final class ExactHlsSegmentDownloader implements Downloader {
     CacheWriter writer = currentWriter;
     if (writer != null) {
       writer.cancel();
+    }
+    wake();
+  }
+
+  /**
+   * The video got a player, which reads the same cache: the download goes on to its end without
+   * waiting for the players, as a load of the video on screen. Stopped mid-segment instead, it
+   * kept the player waiting on the segment's cache lock until the stop landed (up to {@link
+   * NetworkPriority#SAMPLE_INTERVAL_MS} later), and the player then fetched the rest itself.
+   */
+  void handOff() {
+    handedOff = true;
+    wake();
+  }
+
+  private void wake() {
+    synchronized (waitSignal) {
+      waitSignal.notifyAll();
     }
   }
 
@@ -279,7 +318,22 @@ final class ExactHlsSegmentDownloader implements Downloader {
       }
     }
     Uri segmentUri = UriUtil.resolveToUri(baseUri, segment.url);
-    out.add(new DataSpec(segmentUri, segment.byteRangeOffset, segment.byteRangeLength));
+    out.add(segmentDataSpec(segmentUri, segment.byteRangeOffset, segment.byteRangeLength));
+  }
+
+  /**
+   * A segment's data spec. It lets the cache split the segment into files of the prefetch's
+   * fragment size (VideoPlayerPlugin.PREFETCH_FRAGMENT_BYTES), which the cache writes only for data
+   * specs that allow it.
+   */
+  @VisibleForTesting
+  static DataSpec segmentDataSpec(@NonNull Uri uri, long offset, long length) {
+    return new DataSpec.Builder()
+        .setUri(uri)
+        .setPosition(offset)
+        .setLength(length)
+        .setFlags(DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)
+        .build();
   }
 
   /**

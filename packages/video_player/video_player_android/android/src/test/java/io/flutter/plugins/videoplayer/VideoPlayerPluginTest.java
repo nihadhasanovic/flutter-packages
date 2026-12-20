@@ -18,8 +18,12 @@ import io.flutter.plugins.videoplayer.platformview.PlatformVideoViewFactory;
 import io.flutter.plugins.videoplayer.platformview.PlatformViewVideoPlayer;
 import io.flutter.plugins.videoplayer.texture.TextureVideoPlayer;
 import io.flutter.view.TextureRegistry;
+import androidx.media3.datasource.cache.CacheDataSource;
+import androidx.media3.exoplayer.offline.Downloader;
 import java.lang.reflect.Field;
+import java.time.Duration;
 import java.util.HashMap;
+import java.util.Map;
 import kotlin.Result;
 import kotlin.Unit;
 import org.junit.Before;
@@ -29,6 +33,7 @@ import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.MockitoAnnotations;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
 
 @RunWith(RobolectricTestRunner.class)
 public class VideoPlayerPluginTest {
@@ -115,6 +120,42 @@ public class VideoPlayerPluginTest {
       final LongSparseArray<VideoPlayer> videoPlayers = getVideoPlayers();
       assertTrue(videoPlayers.get(ids.getPlayerId()) instanceof TextureVideoPlayer);
     }
+  }
+
+  /** A preload in flight for {@code uri}, as preloadIntoCache leaves it (not started here). */
+  @SuppressWarnings("unchecked")
+  private ExactHlsSegmentDownloader preloadInFlight(String uri) throws Exception {
+    ExactHlsSegmentDownloader downloader =
+        new ExactHlsSegmentDownloader(
+            RuntimeEnvironment.getApplication(), new CacheDataSource.Factory(), uri, 1);
+    Field field = VideoPlayerPlugin.class.getDeclaredField("preloadDownloadersByUri");
+    field.setAccessible(true);
+    ((Map<String, Downloader>) field.get(plugin)).put(uri, downloader);
+    return downloader;
+  }
+
+  @Test
+  public void cancelPreload_thenThePlayerPrepares_theDownloadGoesOnForIt() throws Exception {
+    final String uri = "https://example.com/video.m3u8";
+    final ExactHlsSegmentDownloader downloader = preloadInFlight(uri);
+
+    plugin.cancelPreload(uri);
+    assertFalse(downloader.isCanceled());
+    plugin.handOffPreload(uri);
+    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(VideoPlayerPlugin.HAND_OFF_MS));
+
+    assertFalse(downloader.isCanceled());
+  }
+
+  @Test
+  public void cancelPreload_withNoPlayerPreparing_stopsTheDownload() throws Exception {
+    final String uri = "https://example.com/video.m3u8";
+    final ExactHlsSegmentDownloader downloader = preloadInFlight(uri);
+
+    plugin.cancelPreload(uri);
+    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(VideoPlayerPlugin.HAND_OFF_MS));
+
+    assertTrue(downloader.isCanceled());
   }
 
   @Test

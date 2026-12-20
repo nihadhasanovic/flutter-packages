@@ -1,0 +1,171 @@
+package io.flutter.plugins.videoplayer;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+import android.net.Uri;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.media3.common.C;
+import androidx.media3.database.StandaloneDatabaseProvider;
+import androidx.media3.datasource.BaseDataSource;
+import androidx.media3.datasource.DataSpec;
+import androidx.media3.datasource.FileDataSource;
+import androidx.media3.datasource.cache.CacheDataSource;
+import androidx.media3.datasource.cache.CacheWriter;
+import androidx.media3.datasource.cache.NoOpCacheEvictor;
+import androidx.media3.datasource.cache.SimpleCache;
+import java.io.File;
+import java.io.IOException;
+import java.util.Arrays;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+
+@RunWith(RobolectricTestRunner.class)
+public final class PrefetchFragmentsTest {
+  private static final Uri SEGMENT = Uri.parse("https://cdn.example/abc_720_0.ts");
+  private static final int SEGMENT_BYTES = 1_200_000;
+  private static final int SENT_BEFORE_THE_STALL = 300 * 1024;
+
+  @Rule public final TemporaryFolder folder = new TemporaryFolder();
+
+  private SimpleCache cache;
+
+  @Before
+  public void setUp() throws IOException {
+    File dir = folder.newFolder("cache");
+    cache =
+        new SimpleCache(
+            dir,
+            new NoOpCacheEvictor(),
+            new StandaloneDatabaseProvider(RuntimeEnvironment.getApplication()));
+  }
+
+  @After
+  public void tearDown() {
+    cache.release();
+  }
+
+  /** A player reads the segment's start while the prefetch is still downloading the rest. */
+  @Test
+  public void aPlayerReadsWhatThePrefetchHasWrittenSoFar() throws Exception {
+    StallingSegment network = new StallingSegment();
+    CacheDataSource.Factory prefetch =
+        VideoPlayerPlugin.prefetchCacheDataSourceFactory(cache, () -> network);
+    Thread prefetching =
+        new Thread(
+            () -> {
+              try {
+                new CacheWriter(
+                        prefetch.createDataSourceForDownloading(),
+                        ExactHlsSegmentDownloader.segmentDataSpec(SEGMENT, 0, C.LENGTH_UNSET),
+                        null,
+                        null)
+                    .cache();
+              } catch (IOException e) {
+                throw new RuntimeException(e);
+              }
+            });
+    prefetching.start();
+    try {
+      assertTrue(network.stalled.await(2, TimeUnit.SECONDS));
+
+      // The player's own source: blocks on the cache while another writer holds the range, and
+      // must not reach the network here.
+      CacheDataSource player =
+          new CacheDataSource(
+              cache,
+              new FileDataSource(),
+              new FileDataSource(),
+              null,
+              CacheDataSource.FLAG_BLOCK_ON_CACHE,
+              null);
+      int length = (int) VideoPlayerPlugin.PREFETCH_FRAGMENT_BYTES;
+      byte[] read = new byte[length];
+      Thread reading =
+          new Thread(
+              () -> {
+                try {
+                  player.open(new DataSpec(SEGMENT, 0, length));
+                  int done = 0;
+                  while (done < length) {
+                    int n = player.read(read, done, length - done);
+                    if (n == C.RESULT_END_OF_INPUT) break;
+                    done += n;
+                  }
+                  player.close();
+                } catch (IOException e) {
+                  throw new RuntimeException(e);
+                }
+              });
+      reading.start();
+      reading.join(2000);
+
+      assertFalse("the player waited for the whole segment", reading.isAlive());
+      assertArrayEquals(Arrays.copyOf(StallingSegment.BYTES, length), read);
+    } finally {
+      network.resume.countDown();
+      prefetching.join(2000);
+    }
+  }
+
+  /** A segment from the network that stops after {@link #SENT_BEFORE_THE_STALL} bytes. */
+  private static final class StallingSegment extends BaseDataSource {
+    final CountDownLatch stalled = new CountDownLatch(1);
+    final CountDownLatch resume = new CountDownLatch(1);
+    private long position;
+    @Nullable private Uri uri;
+
+    StallingSegment() {
+      super(/* isNetwork= */ true);
+    }
+
+    static final byte[] BYTES = new byte[SEGMENT_BYTES];
+
+    static {
+      for (int i = 0; i < BYTES.length; i++) BYTES[i] = (byte) (i * 31);
+    }
+
+    @Override
+    public long open(@NonNull DataSpec dataSpec) {
+      uri = dataSpec.uri;
+      position = dataSpec.position;
+      return SEGMENT_BYTES - position;
+    }
+
+    @Override
+    public int read(@NonNull byte[] buffer, int offset, int length) throws IOException {
+      if (position >= SEGMENT_BYTES) return C.RESULT_END_OF_INPUT;
+      if (position >= SENT_BEFORE_THE_STALL) {
+        stalled.countDown();
+        try {
+          resume.await();
+        } catch (InterruptedException e) {
+          throw new IOException(e);
+        }
+      }
+      int n = (int) Math.min(length, Math.min(SEGMENT_BYTES - position, 16 * 1024));
+      System.arraycopy(BYTES, (int) position, buffer, offset, n);
+      position += n;
+      return n;
+    }
+
+    @Nullable
+    @Override
+    public Uri getUri() {
+      return uri;
+    }
+
+    @Override
+    public void close() {}
+  }
+}
