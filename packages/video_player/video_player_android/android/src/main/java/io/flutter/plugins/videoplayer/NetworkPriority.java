@@ -4,6 +4,7 @@
 
 package io.flutter.plugins.videoplayer;
 
+import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -13,6 +14,7 @@ import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.Player;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -34,7 +36,13 @@ import java.util.Set;
  * </ul>
  *
  * <p>On a slow network the neighbours otherwise take a share of the bandwidth the current video
- * needs, and it stalls or never starts.
+ * needs, and it stalls or never starts. On a fast one ({@link #FAST_NETWORK_BPS}) both rules
+ * cost more than they save: feed videos come in 2 s segments, so a video just swiped to plays
+ * with one segment, under {@link #STARVED_BUFFER_MS}, and in swipes about 0.35 s apart every
+ * neighbour's first segment waited behind the playing video's second, which the swipe then left
+ * unwatched (their first frames came after their page had settled). There a playing player is
+ * starved only under {@link #FAST_NETWORK_STARVED_BUFFER_MS} and preloads don't wait for
+ * initializing players.
  *
  * <p>Players are sampled on the main thread, where ExoPlayer may be read, every {@link
  * #SAMPLE_INTERVAL_MS} while any is registered. A load control alone cannot tell: it is not asked
@@ -43,6 +51,12 @@ import java.util.Set;
 final class NetworkPriority {
   /** A playing player with less than this buffered gets the network to itself. */
   static final long STARVED_BUFFER_MS = 3000;
+
+  /** The shared bandwidth estimate from which the network counts as fast. */
+  static final long FAST_NETWORK_BPS = 15_000_000;
+
+  /** On a fast network, a playing player with less than this buffered gets the network. */
+  static final long FAST_NETWORK_STARVED_BUFFER_MS = 1000;
 
   static final long SAMPLE_INTERVAL_MS = 150;
 
@@ -57,6 +71,7 @@ final class NetworkPriority {
   private static boolean isSampling;
   private static volatile boolean starved;
   private static volatile boolean initializing;
+  private static volatile boolean fastNetwork;
 
   private NetworkPriority() {}
 
@@ -88,7 +103,7 @@ final class NetworkPriority {
 
   /** Whether data-only preloads should leave the network to the players. Any thread. */
   static boolean shouldPreloadsWait() {
-    return starved || initializing;
+    return starved || (initializing && !fastNetwork);
   }
 
   /**
@@ -123,6 +138,11 @@ final class NetworkPriority {
     initializing = value;
   }
 
+  @VisibleForTesting
+  static void setFastNetworkForTest(boolean value) {
+    fastNetwork = value;
+  }
+
   interface Canceled {
     boolean isCanceled();
   }
@@ -131,11 +151,20 @@ final class NetworkPriority {
   private static void sample() {
     boolean anyStarved = false;
     boolean anyInitializing = false;
+    final Context context = ApplicationContextHolder.get();
+    final boolean fast =
+        context != null
+            && DefaultBandwidthMeter.getSingletonInstance(context).getBitrateEstimate()
+                >= FAST_NETWORK_BPS;
     for (ExoPlayer player : players) {
       final int state = player.getPlaybackState();
       if (!anyStarved
           && isStarved(
-              player.getPlayWhenReady(), player.isLoading(), state, player.getTotalBufferedDuration())) {
+              player.getPlayWhenReady(),
+              player.isLoading(),
+              state,
+              player.getTotalBufferedDuration(),
+              fast)) {
         anyStarved = true;
       }
       if (!anyInitializing && isInitializing(state, player.isLoading(), player.getDuration())) {
@@ -144,6 +173,7 @@ final class NetworkPriority {
     }
     starved = anyStarved;
     initializing = anyInitializing;
+    fastNetwork = fast;
     if (players.isEmpty()) {
       isSampling = false;
       return;
@@ -167,11 +197,15 @@ final class NetworkPriority {
 
   @VisibleForTesting
   static boolean isStarved(
-      boolean playWhenReady, boolean isLoading, int playbackState, long bufferedMs) {
+      boolean playWhenReady,
+      boolean isLoading,
+      int playbackState,
+      long bufferedMs,
+      boolean fastNetwork) {
     return playWhenReady
         && isLoading
         && playbackState != Player.STATE_ENDED
         && playbackState != Player.STATE_IDLE
-        && bufferedMs < STARVED_BUFFER_MS;
+        && bufferedMs < (fastNetwork ? FAST_NETWORK_STARVED_BUFFER_MS : STARVED_BUFFER_MS);
   }
 }
