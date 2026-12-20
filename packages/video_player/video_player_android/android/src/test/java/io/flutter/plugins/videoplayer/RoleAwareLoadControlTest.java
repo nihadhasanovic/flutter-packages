@@ -37,6 +37,8 @@ public final class RoleAwareLoadControlTest {
   @After
   public void tearDown() {
     NetworkPriority.setForegroundStarvedForTest(false);
+    NetworkPriority.setFastNetworkForTest(false);
+    NetworkPriority.setNeighbourNotReadyForTest(false);
   }
 
   private static LoadControl.Parameters params(boolean playWhenReady, long bufferedUs) {
@@ -113,6 +115,21 @@ public final class RoleAwareLoadControlTest {
     when(delegate.shouldContinueLoading(playing)).thenReturn(true);
     NetworkPriority.setForegroundStarvedForTest(true);
     assertTrue(loadControl.shouldContinueLoading(playing));
+  }
+
+  @Test
+  public void playingStopsForANeighbourNotReadyOnAFastNetwork() {
+    LoadControl.Parameters playing = params(true, 2_000_000L);
+    when(delegate.shouldContinueLoading(playing)).thenReturn(true);
+    NetworkPriority.setFastNetworkForTest(true);
+    assertTrue(loadControl.shouldContinueLoading(playing));
+
+    NetworkPriority.setNeighbourNotReadyForTest(true);
+    assertFalse(loadControl.shouldContinueLoading(playing));
+
+    LoadControl.Parameters short_ = params(true, 500_000L);
+    when(delegate.shouldContinueLoading(short_)).thenReturn(true);
+    assertTrue(loadControl.shouldContinueLoading(short_));
   }
 
   @Test

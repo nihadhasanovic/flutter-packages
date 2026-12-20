@@ -33,6 +33,10 @@ import java.util.Set;
  *       (buffering before it was first ready). The video the user lands on is initializing too,
  *       and on a slow network two preloads otherwise take most of the bandwidth its first segment
  *       needs.
+ *   <li>On a fast network ({@link #FAST_NETWORK_BPS}), while a paused player has not reached its
+ *       first frame ({@link #isNeighbourNotReady}), the playing player stops loading once it has
+ *       {@link #FAST_NETWORK_STARVED_BUFFER_MS} buffered ({@link #shouldPlayingYield}) and preloads
+ *       wait: the next videos' first segments go before a second segment of the playing one.
  * </ul>
  *
  * <p>On a slow network the neighbours otherwise take a share of the bandwidth the current video
@@ -72,6 +76,7 @@ final class NetworkPriority {
   private static volatile boolean starved;
   private static volatile boolean initializing;
   private static volatile boolean fastNetwork;
+  private static volatile boolean neighbourNotReady;
 
   private NetworkPriority() {}
 
@@ -93,6 +98,7 @@ final class NetworkPriority {
     if (players.isEmpty()) {
       starved = false;
       initializing = false;
+      neighbourNotReady = false;
     }
   }
 
@@ -103,7 +109,17 @@ final class NetworkPriority {
 
   /** Whether data-only preloads should leave the network to the players. Any thread. */
   static boolean shouldPreloadsWait() {
-    return starved || (initializing && !fastNetwork);
+    return starved || (fastNetwork ? neighbourNotReady : initializing);
+  }
+
+  /**
+   * Whether the playing player, with {@code bufferedUs} buffered, should leave the network to a
+   * paused player still loading toward its first frame. Any thread.
+   */
+  static boolean shouldPlayingYield(long bufferedUs) {
+    return fastNetwork
+        && neighbourNotReady
+        && bufferedUs >= FAST_NETWORK_STARVED_BUFFER_MS * 1000;
   }
 
   /**
@@ -143,6 +159,11 @@ final class NetworkPriority {
     fastNetwork = value;
   }
 
+  @VisibleForTesting
+  static void setNeighbourNotReadyForTest(boolean value) {
+    neighbourNotReady = value;
+  }
+
   interface Canceled {
     boolean isCanceled();
   }
@@ -151,6 +172,7 @@ final class NetworkPriority {
   private static void sample() {
     boolean anyStarved = false;
     boolean anyInitializing = false;
+    boolean anyNeighbourNotReady = false;
     final Context context = ApplicationContextHolder.get();
     final boolean fast =
         context != null
@@ -170,9 +192,13 @@ final class NetworkPriority {
       if (!anyInitializing && isInitializing(state, player.isLoading(), player.getDuration())) {
         anyInitializing = true;
       }
+      if (!anyNeighbourNotReady && isNeighbourNotReady(player.getPlayWhenReady(), state)) {
+        anyNeighbourNotReady = true;
+      }
     }
     starved = anyStarved;
     initializing = anyInitializing;
+    neighbourNotReady = anyNeighbourNotReady;
     fastNetwork = fast;
     if (players.isEmpty()) {
       isSampling = false;
@@ -193,6 +219,15 @@ final class NetworkPriority {
     return playbackState == Player.STATE_BUFFERING
         && isLoading
         && durationMs == androidx.media3.common.C.TIME_UNSET;
+  }
+
+  /**
+   * Whether a player is a paused one (a video prepared ahead or behind) that has not reached its
+   * first frame: a paused player that was ready stays {@code STATE_READY}.
+   */
+  @VisibleForTesting
+  static boolean isNeighbourNotReady(boolean playWhenReady, int playbackState) {
+    return !playWhenReady && playbackState == Player.STATE_BUFFERING;
   }
 
   @VisibleForTesting

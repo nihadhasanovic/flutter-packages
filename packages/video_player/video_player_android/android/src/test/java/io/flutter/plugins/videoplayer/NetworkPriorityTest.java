@@ -21,6 +21,7 @@ public final class NetworkPriorityTest {
     NetworkPriority.setForegroundStarvedForTest(false);
     NetworkPriority.setInitializingForTest(false);
     NetworkPriority.setFastNetworkForTest(false);
+    NetworkPriority.setNeighbourNotReadyForTest(false);
   }
 
   @Test
@@ -85,11 +86,39 @@ public final class NetworkPriorityTest {
   }
 
   @Test
-  public void onAFastNetworkPreloadsWaitOnlyForAStarvedPlayer() {
+  public void onAFastNetworkPreloadsWaitForAStarvedPlayerOrANeighbourNotReady() {
     NetworkPriority.setFastNetworkForTest(true);
     NetworkPriority.setInitializingForTest(true);
     assertFalse(NetworkPriority.shouldPreloadsWait());
+    NetworkPriority.setNeighbourNotReadyForTest(true);
+    assertTrue(NetworkPriority.shouldPreloadsWait());
+    NetworkPriority.setNeighbourNotReadyForTest(false);
     NetworkPriority.setForegroundStarvedForTest(true);
     assertTrue(NetworkPriority.shouldPreloadsWait());
+  }
+
+  @Test
+  public void onASlowNetworkANeighbourNotReadyChangesNothing() {
+    NetworkPriority.setNeighbourNotReadyForTest(true);
+    assertFalse(NetworkPriority.shouldPreloadsWait());
+    assertFalse(NetworkPriority.shouldPlayingYield(10_000_000L));
+  }
+
+  @Test
+  public void aPausedPlayerBufferingHasNotReachedItsFirstFrame() {
+    assertTrue(NetworkPriority.isNeighbourNotReady(false, Player.STATE_BUFFERING));
+    assertFalse(NetworkPriority.isNeighbourNotReady(false, Player.STATE_READY));
+    assertFalse(NetworkPriority.isNeighbourNotReady(false, Player.STATE_IDLE));
+    assertFalse(NetworkPriority.isNeighbourNotReady(true, Player.STATE_BUFFERING));
+  }
+
+  @Test
+  public void onAFastNetworkThePlayingPlayerYieldsToANeighbourOnlyAboveTheStarvedBuffer() {
+    long starvedUs = NetworkPriority.FAST_NETWORK_STARVED_BUFFER_MS * 1000;
+    NetworkPriority.setFastNetworkForTest(true);
+    assertFalse(NetworkPriority.shouldPlayingYield(starvedUs));
+    NetworkPriority.setNeighbourNotReadyForTest(true);
+    assertTrue(NetworkPriority.shouldPlayingYield(starvedUs));
+    assertFalse(NetworkPriority.shouldPlayingYield(starvedUs - 1));
   }
 }

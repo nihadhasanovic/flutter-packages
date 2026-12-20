@@ -20,7 +20,8 @@ import androidx.media3.exoplayer.upstream.Allocator;
  * play, loading is delegated and the larger playing limits apply, with a target that grows with
  * the position played (see {@link #PLAYING_START_BUFFER_US}).
  *
- * <p>A paused player also stops loading while the playing one is short of buffer (see {@link
+ * <p>A paused player also stops loading while the playing one is short of buffer, and on a fast
+ * network the playing one stops while a paused one has not reached its first frame (see {@link
  * NetworkPriority}).
  *
  * <p>Only the non-deprecated {@link LoadControl} methods are forwarded; the deprecated overloads
@@ -61,6 +62,8 @@ final class RoleAwareLoadControl implements LoadControl {
       }
     } else if (parameters.bufferedDurationUs
         >= playingBufferTargetUs(parameters.playbackPositionUs, preloadBufferUs)) {
+      return false;
+    } else if (NetworkPriority.shouldPlayingYield(parameters.bufferedDurationUs)) {
       return false;
     }
     return delegate.shouldContinueLoading(parameters);
