@@ -78,9 +78,10 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
 
   private final ExecutorService preloadExecutor = Executors.newFixedThreadPool(2);
   // Playlist-only prefetches (segmentCount 0) run apart, so a run of them never queues ahead of
-  // the segment prefetches of the videos next in line. Four at a time: on a CDN miss each request
-  // waits ~200 ms for a few hundred bytes, and a grid's tiles in view need a dozen videos' worth.
-  private final ExecutorService playlistExecutor = Executors.newFixedThreadPool(4);
+  // the segment prefetches of the videos next in line. Several at once only while no video plays
+  // (PlaylistMemory.prefetchInTurn).
+  private final ExecutorService playlistExecutor =
+      Executors.newFixedThreadPool(PlaylistMemory.SLOTS);
   private final Handler mainThreadHandler = new Handler(Looper.getMainLooper());
 
   /** How long {@link #dispose(long)} lets a stopped player tear its decoders down before release. */
@@ -410,7 +411,8 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
           () -> {
             Throwable error = null;
             try {
-              PlaylistMemory.prefetch(network, Uri.parse(uri));
+              PlaylistMemory.prefetchInTurn(
+                  network, Uri.parse(uri), NetworkPriority.isAnyPlaying());
             } catch (Exception e) {
               error = e;
             }

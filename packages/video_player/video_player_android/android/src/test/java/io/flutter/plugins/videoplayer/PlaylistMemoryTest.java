@@ -23,6 +23,10 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -134,6 +138,100 @@ public final class PlaylistMemoryTest {
     source.open(new DataSpec(V720, 3, -1));
     source.close();
     assertEquals(2, cache.opened.size());
+  }
+
+  @Test
+  public void prefetchesRunTogetherWhileNoVideoPlaysAndOneAtATimeWhileOneDoes() throws Exception {
+    assertEquals(2, mostPrefetchesOpenAtOnce(false));
+    assertEquals(1, mostPrefetchesOpenAtOnce(true));
+  }
+
+  /**
+   * Starts two prefetches of a media playlist each, on two threads, through a network that holds
+   * each request open 200 ms, and returns how many requests were open at once.
+   */
+  private static int mostPrefetchesOpenAtOnce(boolean videoPlaying) throws Exception {
+    AtomicInteger open = new AtomicInteger();
+    AtomicInteger most = new AtomicInteger();
+    DataSource.Factory network = () -> new SlowNetwork(open, most);
+    ExecutorService threads = Executors.newFixedThreadPool(2);
+    try {
+      List<Future<?>> done = new ArrayList<>();
+      for (String name : new String[] {"a", "b"}) {
+        Uri uri = Uri.parse("https://cdn.example/" + name + ".m3u8");
+        done.add(
+            threads.submit(
+                () -> {
+                  PlaylistMemory.prefetchInTurn(network, uri, videoPlaying);
+                  return null;
+                }));
+      }
+      for (Future<?> each : done) {
+        each.get();
+      }
+    } finally {
+      threads.shutdownNow();
+    }
+    return most.get();
+  }
+
+  /** Serves a media playlist for any URI, each request held open 200 ms. */
+  private static final class SlowNetwork implements DataSource {
+    private final AtomicInteger open;
+    private final AtomicInteger most;
+    private final byte[] body = bytes("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
+    private int position;
+    private boolean isOpen;
+
+    SlowNetwork(AtomicInteger open, AtomicInteger most) {
+      this.open = open;
+      this.most = most;
+    }
+
+    @Override
+    public void addTransferListener(@NonNull TransferListener transferListener) {}
+
+    @Override
+    public long open(@NonNull DataSpec dataSpec) throws IOException {
+      isOpen = true;
+      most.accumulateAndGet(open.incrementAndGet(), Math::max);
+      try {
+        Thread.sleep(200);
+      } catch (InterruptedException e) {
+        throw new IOException(e);
+      }
+      position = 0;
+      return body.length;
+    }
+
+    @Override
+    public int read(@NonNull byte[] buffer, int offset, int length) {
+      if (position == body.length) return -1;
+      int count = Math.min(length, body.length - position);
+      System.arraycopy(body, position, buffer, offset, count);
+      position += count;
+      return count;
+    }
+
+    @Nullable
+    @Override
+    public Uri getUri() {
+      return null;
+    }
+
+    @NonNull
+    @Override
+    public Map<String, List<String>> getResponseHeaders() {
+      return Collections.emptyMap();
+    }
+
+    @Override
+    public void close() {
+      if (isOpen) {
+        isOpen = false;
+        open.decrementAndGet();
+      }
+    }
   }
 
   @Test

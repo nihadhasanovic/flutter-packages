@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Semaphore;
 
 /**
  * HLS playlists fetched ahead for videos further away than the segment prefetch reaches, so a
@@ -43,7 +44,32 @@ final class PlaylistMemory {
         }
       };
 
+  /**
+   * Prefetches run at once while no video plays: a profile grid at rest asks for a dozen videos'
+   * playlists, and on a CDN miss each request waits ~200 ms for a few hundred bytes.
+   */
+  static final int SLOTS = 4;
+
+  private static final Semaphore slots = new Semaphore(SLOTS, true);
+
   private PlaylistMemory() {}
+
+  /**
+   * {@link #prefetch}, up to {@link #SLOTS} at once while {@code videoPlaying} is false, and one at
+   * a time while it is true, so a playing video never shares the network with more of them. Blocks:
+   * call off the main thread.
+   */
+  static void prefetchInTurn(
+      @NonNull DataSource.Factory network, @NonNull Uri uri, boolean videoPlaying)
+      throws IOException, InterruptedException {
+    int taken = videoPlaying ? SLOTS : 1;
+    slots.acquire(taken);
+    try {
+      prefetch(network, uri);
+    } finally {
+      slots.release(taken);
+    }
+  }
 
   @VisibleForTesting
   static synchronized void put(@NonNull Uri uri, @NonNull byte[] playlist) {

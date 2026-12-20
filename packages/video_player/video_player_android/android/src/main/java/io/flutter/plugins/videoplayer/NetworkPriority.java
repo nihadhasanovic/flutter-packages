@@ -77,6 +77,7 @@ final class NetworkPriority {
   private static volatile boolean initializing;
   private static volatile boolean fastNetwork;
   private static volatile boolean neighbourNotReady;
+  private static volatile boolean playing;
 
   private NetworkPriority() {}
 
@@ -99,7 +100,13 @@ final class NetworkPriority {
       starved = false;
       initializing = false;
       neighbourNotReady = false;
+      playing = false;
     }
+  }
+
+  /** Whether a video is playing or about to (a player set to play). Any thread. */
+  static boolean isAnyPlaying() {
+    return playing;
   }
 
   /** Whether the playing video needs all the bandwidth right now. Any thread. */
@@ -178,6 +185,7 @@ final class NetworkPriority {
     boolean anyStarved = false;
     boolean anyInitializing = false;
     boolean anyNeighbourNotReady = false;
+    boolean anyPlaying = false;
     final Context context = ApplicationContextHolder.get();
     final boolean fast =
         context != null
@@ -200,10 +208,14 @@ final class NetworkPriority {
       if (!anyNeighbourNotReady && isNeighbourNotReady(player.getPlayWhenReady(), state)) {
         anyNeighbourNotReady = true;
       }
+      if (player.getPlayWhenReady()) {
+        anyPlaying = true;
+      }
     }
     starved = anyStarved;
     initializing = anyInitializing;
     neighbourNotReady = anyNeighbourNotReady;
+    playing = anyPlaying;
     fastNetwork = fast;
     if (players.isEmpty()) {
       isSampling = false;
