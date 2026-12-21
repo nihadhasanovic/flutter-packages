@@ -185,7 +185,6 @@ final class PooledPlayer
     vpm.setFile(fileName == null ? "" : fileName);
     if (Vpm.isEnabled()) Vpm.log("prepare id=" + fileName + " pool=" + id + " gen=" + generation);
     player.setPlayWhenReady(false);
-    heldLoads.setHeld(false);
     setFocused(false);
     if (roleAwareLoadControl != null) {
       roleAwareLoadControl.setLoadsFirstFrame(true);
@@ -207,6 +206,7 @@ final class PooledPlayer
                 options.httpHeaders)
             : null;
     trackSelections.setVideo(url, cache, bufferOptions);
+    heldLoads.nextVideo();
     mediaSources.setDataSourceFactory(
         heldLoads.wrap(
             cache != null ? cache : CountingDataSource.wrap(new DefaultDataSource.Factory(context)),
@@ -214,6 +214,9 @@ final class PooledPlayer
     // No stop() in between: a player that goes straight to its next video keeps its decoder.
     player.setMediaSource(mediaSources.createMediaSource(MediaItem.fromUri(uri)));
     player.prepare();
+    // After setMediaSource: a read of the video before, woken here, ends once the player let it go.
+    heldLoads.setHeld(false);
+    NetworkPriority.setLeft(player, false);
     long marker = generation;
     player
         .createMessage((messageType, payload) -> renderGeneration = marker)
@@ -231,6 +234,7 @@ final class PooledPlayer
     }
     playRequestedNs = System.nanoTime();
     heldLoads.setHeld(false);
+    NetworkPriority.setLeft(player, false);
     setFocused(false);
     // Stopped in the background to free its decoder.
     if (player.getPlaybackState() == Player.STATE_IDLE) {
@@ -247,7 +251,7 @@ final class PooledPlayer
     if (Vpm.isEnabled()) Vpm.log("pause id=" + fileName + " pool=" + id);
     // Played or focused, then paused: the user moved on from it.
     if (player.getPlayWhenReady() || isFocused) {
-      hold();
+      leave();
     }
     setFocused(false);
     player.pause();
@@ -262,12 +266,22 @@ final class PooledPlayer
   void focus() {
     if (Vpm.isEnabled()) Vpm.log("focus id=" + fileName + " pool=" + id);
     heldLoads.setHeld(false);
+    NetworkPriority.setLeft(player, false);
     setFocused(true);
   }
 
   /** The user is not on this video: it loads only while the one they are on has enough buffer. */
   private void hold() {
     heldLoads.setHeld(true);
+    if (roleAwareLoadControl != null) {
+      roleAwareLoadControl.setLoadsFirstFrame(false);
+    }
+  }
+
+  /** The user moved on from this video: its download closes until they come back to it. */
+  private void leave() {
+    heldLoads.leave();
+    NetworkPriority.setLeft(player, true);
     if (roleAwareLoadControl != null) {
       roleAwareLoadControl.setLoadsFirstFrame(false);
     }
@@ -287,7 +301,7 @@ final class PooledPlayer
    * player stops, but keeps its decoder for the next video. The next prepare sets the cap again.
    */
   void park() {
-    hold();
+    leave();
     setFocused(false);
     player.pause();
     if (roleAwareLoadControl != null) {
@@ -329,11 +343,13 @@ final class PooledPlayer
   void stop() {
     setFocused(false);
     player.stop();
+    heldLoads.endVideo();
   }
 
   void release() {
     NetworkPriority.unregister(player);
     player.release();
+    heldLoads.endVideo();
     surfaceProducer.release();
   }
 

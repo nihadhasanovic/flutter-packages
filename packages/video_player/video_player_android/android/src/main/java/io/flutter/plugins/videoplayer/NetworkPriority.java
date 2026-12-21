@@ -77,6 +77,11 @@ final class NetworkPriority {
    * ready): it counts as playing. Main thread.
    */
   @Nullable private static ExoPlayer focused;
+  /**
+   * Players whose video the user left ({@link HeldLoadGate#leave}): their download is closed, so
+   * one left before it was ready stays buffering, and is no neighbour still loading. Main thread.
+   */
+  private static final Set<ExoPlayer> left = Collections.newSetFromMap(new IdentityHashMap<>());
   // Created on first use, so the class loads without a main looper (JVM unit tests).
   @Nullable private static Handler handler;
   private static final Runnable sample = NetworkPriority::sample;
@@ -106,6 +111,7 @@ final class NetworkPriority {
   @MainThread
   static void unregister(@NonNull ExoPlayer player) {
     players.remove(player);
+    left.remove(player);
     if (focused == player) {
       focused = null;
     }
@@ -125,6 +131,16 @@ final class NetworkPriority {
       focused = player;
     } else if (focused == player) {
       focused = null;
+    }
+  }
+
+  /** Marks {@code player}'s video as left by the user, or unmarks it. */
+  @MainThread
+  static void setLeft(@NonNull ExoPlayer player, boolean isLeft) {
+    if (isLeft) {
+      left.add(player);
+    } else {
+      left.remove(player);
     }
   }
 
@@ -231,6 +247,9 @@ final class NetworkPriority {
             && DefaultBandwidthMeter.getSingletonInstance(context).getBitrateEstimate()
                 >= FAST_NETWORK_BPS;
     for (ExoPlayer player : players) {
+      if (left.contains(player)) {
+        continue;
+      }
       final int state = player.getPlaybackState();
       if (!anyStarved
           && isStarved(

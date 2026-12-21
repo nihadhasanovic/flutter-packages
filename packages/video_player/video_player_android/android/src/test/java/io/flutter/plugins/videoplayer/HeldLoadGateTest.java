@@ -7,6 +7,7 @@ package io.flutter.plugins.videoplayer;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -20,7 +21,14 @@ import androidx.media3.common.Player;
 import androidx.media3.datasource.ByteArrayDataSource;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSpec;
+import androidx.media3.datasource.TransferListener;
 import androidx.media3.exoplayer.ExoPlayer;
+import java.io.IOException;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -129,6 +137,140 @@ public final class HeldLoadGateTest {
     source.close();
   }
 
+  /** Serves {@code bytes} from any position, noting where each open started and each close. */
+  private static final class RecordingSource implements DataSource {
+    final List<Long> openedAt = new CopyOnWriteArrayList<>();
+    volatile int closes;
+    private final ByteArrayDataSource bytes;
+
+    RecordingSource(byte[] bytes) {
+      this.bytes = new ByteArrayDataSource(bytes);
+    }
+
+    @Override
+    public void addTransferListener(TransferListener transferListener) {}
+
+    @Override
+    public long open(DataSpec dataSpec) throws IOException {
+      openedAt.add(dataSpec.position);
+      return bytes.open(dataSpec);
+    }
+
+    @Override
+    public int read(byte[] buffer, int offset, int length) {
+      return bytes.read(buffer, offset, length);
+    }
+
+    @Override
+    public Uri getUri() {
+      return bytes.getUri();
+    }
+
+    @Override
+    public void close() {
+      closes++;
+      bytes.close();
+    }
+  }
+
+  /** {@code gate}'s data source over {@code upstream}, opened and read 2 bytes into. */
+  private static DataSource openAndReadTwo(HeldLoadGate gate, RecordingSource upstream, int flags)
+      throws IOException {
+    DataSource source = gate.wrap(() -> upstream, LEFT).createDataSource();
+    source.open(new DataSpec.Builder().setUri(Uri.parse(LEFT)).setFlags(flags).build());
+    assertEquals(2, source.read(new byte[2], 0, 2));
+    return source;
+  }
+
+  @Test
+  public void aLeftVideosDownloadClosesAndGoesOnWhereItStoppedWhenTheUserComesBack()
+      throws Exception {
+    HeldLoadGate gate = new HeldLoadGate();
+    RecordingSource upstream = new RecordingSource(new byte[] {1, 2, 3, 4});
+    DataSource source = openAndReadTwo(gate, upstream, 0);
+
+    gate.leave();
+    byte[] read = new byte[2];
+    Future<Integer> next = executor.submit(() -> source.read(read, 0, 2));
+    Thread.sleep(200);
+    assertFalse(next.isDone());
+    assertEquals(1, upstream.closes);
+
+    gate.setHeld(false);
+    assertEquals(2, (int) next.get(1, TimeUnit.SECONDS));
+    assertArrayEquals(new byte[] {3, 4}, read);
+    assertEquals(Arrays.asList(0L, 2L), upstream.openedAt);
+    source.close();
+  }
+
+  @Test
+  public void aLeftVideosReadEndsOnceThePlayerHasAnotherVideo() throws Exception {
+    HeldLoadGate gate = new HeldLoadGate();
+    RecordingSource upstream = new RecordingSource(new byte[] {1, 2, 3, 4});
+    DataSource source = openAndReadTwo(gate, upstream, 0);
+
+    gate.leave();
+    Future<Integer> next = executor.submit(() -> source.read(new byte[2], 0, 2));
+    Thread.sleep(200);
+    gate.nextVideo();
+    gate.setHeld(false);
+    ExecutionException error =
+        assertThrows(ExecutionException.class, () -> next.get(1, TimeUnit.SECONDS));
+    assertTrue(error.getCause() instanceof IOException);
+    assertEquals(Collections.singletonList(0L), upstream.openedAt);
+  }
+
+  @Test
+  public void aLeftVideosReadEndsWhenThePlayerStops() throws Exception {
+    HeldLoadGate gate = new HeldLoadGate();
+    RecordingSource upstream = new RecordingSource(new byte[] {1, 2, 3, 4});
+    DataSource source = openAndReadTwo(gate, upstream, 0);
+
+    gate.leave();
+    Future<Integer> next = executor.submit(() -> source.read(new byte[2], 0, 2));
+    Thread.sleep(200);
+    gate.endVideo();
+    ExecutionException error =
+        assertThrows(ExecutionException.class, () -> next.get(1, TimeUnit.SECONDS));
+    assertTrue(error.getCause() instanceof IOException);
+    assertEquals(Collections.singletonList(0L), upstream.openedAt);
+  }
+
+  @Test
+  public void theNextVideoReadsAtOnceAfterTheOneBeforeWasLeft() throws Exception {
+    HeldLoadGate gate = new HeldLoadGate();
+    gate.leave();
+    gate.nextVideo();
+    RecordingSource upstream = new RecordingSource(new byte[] {1, 2, 3, 4});
+    // On the executor: a read taken for the video left would wait for good.
+    Future<Integer> reads =
+        executor.submit(() -> openAndReadTwo(gate, upstream, 0).read(new byte[2], 0, 2));
+    assertEquals(2, (int) reads.get(1, TimeUnit.SECONDS));
+    assertEquals(0, upstream.closes);
+  }
+
+  @Test
+  public void aLeftVideosPlaylistReadIsNotClosed() throws Exception {
+    // A gzip body cannot be reopened at a byte position.
+    HeldLoadGate gate = new HeldLoadGate();
+    RecordingSource upstream = new RecordingSource(new byte[] {1, 2, 3, 4});
+    DataSource source = openAndReadTwo(gate, upstream, DataSpec.FLAG_ALLOW_GZIP);
+    gate.leave();
+    Future<Integer> next = executor.submit(() -> source.read(new byte[2], 0, 2));
+    assertEquals(2, (int) next.get(1, TimeUnit.SECONDS));
+    assertEquals(0, upstream.closes);
+  }
+
+  @Test
+  public void aVideoAheadHeldKeepsItsDownloadOpen() throws Exception {
+    HeldLoadGate gate = new HeldLoadGate();
+    RecordingSource upstream = new RecordingSource(new byte[] {1, 2, 3, 4});
+    DataSource source = openAndReadTwo(gate, upstream, 0);
+    gate.setHeld(true);
+    assertEquals(2, source.read(new byte[2], 0, 2));
+    assertEquals(0, upstream.closes);
+  }
+
   @Test
   public void aFocusedPausedPlayerShortOfBufferIsStarved() {
     ExoPlayer player = mock(ExoPlayer.class);
@@ -151,6 +293,33 @@ public final class HeldLoadGateTest {
       NetworkPriority.setFocused(player, false);
       shadowOf(Looper.getMainLooper()).idleFor(NetworkPriority.SAMPLE_INTERVAL_MS, TimeUnit.MILLISECONDS);
       assertFalse(NetworkPriority.isForegroundStarved());
+    } finally {
+      unregister(player);
+    }
+  }
+
+  @Test
+  public void aLeftPlayerStillBufferingIsNoNeighbourLoading() {
+    // Its download is closed (the gate), so it stays buffering until the user comes back.
+    ExoPlayer player = mock(ExoPlayer.class);
+    when(player.getPlayWhenReady()).thenReturn(false);
+    when(player.isLoading()).thenReturn(true);
+    when(player.getPlaybackState()).thenReturn(Player.STATE_BUFFERING);
+    when(player.getDuration()).thenReturn(C.TIME_UNSET);
+    NetworkPriority.register(player);
+    try {
+      shadowOf(Looper.getMainLooper()).idle();
+      assertTrue(NetworkPriority.shouldPreloadsWait());
+
+      NetworkPriority.setLeft(player, true);
+      shadowOf(Looper.getMainLooper())
+          .idleFor(NetworkPriority.SAMPLE_INTERVAL_MS, TimeUnit.MILLISECONDS);
+      assertFalse(NetworkPriority.shouldPreloadsWait());
+
+      NetworkPriority.setLeft(player, false);
+      shadowOf(Looper.getMainLooper())
+          .idleFor(NetworkPriority.SAMPLE_INTERVAL_MS, TimeUnit.MILLISECONDS);
+      assertTrue(NetworkPriority.shouldPreloadsWait());
     } finally {
       unregister(player);
     }
