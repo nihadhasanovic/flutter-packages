@@ -12,6 +12,7 @@ import androidx.annotation.MainThread;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
+import androidx.media3.common.MediaItem;
 import androidx.media3.common.Player;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
@@ -27,7 +28,8 @@ import java.util.Set;
  * <ul>
  *   <li>While a playing player is loading and has less than {@link #STARVED_BUFFER_MS} buffered,
  *       {@link #isForegroundStarved()} is true: paused players stop loading ({@link
- *       RoleAwareLoadControl}).
+ *       RoleAwareLoadControl}), and a left video's segment already downloading stops reading
+ *       ({@link LeftLoadGate}).
  *   <li>Data-only preloads ({@link ExactHlsSegmentDownloader}) pause between reads while {@link
  *       #shouldPreloadsWait()}: a playing player is starved, or a player is still initializing
  *       (buffering before it was first ready). The video the user lands on is initializing too,
@@ -74,6 +76,8 @@ final class NetworkPriority {
   private static final Runnable sample = NetworkPriority::sample;
   private static boolean isSampling;
   private static volatile boolean starved;
+  /** The URL of the starved player's video, or null. */
+  @Nullable private static volatile String starvedUrl;
   private static volatile boolean initializing;
   private static volatile boolean fastNetwork;
   private static volatile boolean neighbourNotReady;
@@ -98,6 +102,7 @@ final class NetworkPriority {
     players.remove(player);
     if (players.isEmpty()) {
       starved = false;
+      starvedUrl = null;
       initializing = false;
       neighbourNotReady = false;
       playing = false;
@@ -117,6 +122,15 @@ final class NetworkPriority {
   /** Whether data-only preloads should leave the network to the players. Any thread. */
   static boolean shouldPreloadsWait() {
     return starved || (fastNetwork ? neighbourNotReady : initializing);
+  }
+
+  /**
+   * Whether a player whose video {@code url} was left (paused after playing, or parked) should stop
+   * reading: the playing video is short of buffer, and is another one. The same video in another
+   * player waits for this one's segment, which the cache locks while it downloads. Any thread.
+   */
+  static boolean shouldLeftVideoWait(@NonNull String url) {
+    return starved && !url.equals(starvedUrl);
   }
 
   /**
@@ -157,6 +171,11 @@ final class NetworkPriority {
   }
 
   @VisibleForTesting
+  static void setStarvedUrlForTest(@Nullable String url) {
+    starvedUrl = url;
+  }
+
+  @VisibleForTesting
   static void setInitializingForTest(boolean value) {
     initializing = value;
   }
@@ -183,6 +202,7 @@ final class NetworkPriority {
   @MainThread
   private static void sample() {
     boolean anyStarved = false;
+    @Nullable String anyStarvedUrl = null;
     boolean anyInitializing = false;
     boolean anyNeighbourNotReady = false;
     boolean anyPlaying = false;
@@ -201,6 +221,10 @@ final class NetworkPriority {
               player.getTotalBufferedDuration(),
               fast)) {
         anyStarved = true;
+        MediaItem item = player.getCurrentMediaItem();
+        if (item != null && item.localConfiguration != null) {
+          anyStarvedUrl = item.localConfiguration.uri.toString();
+        }
       }
       if (!anyInitializing && isInitializing(state, player.isLoading(), player.getDuration())) {
         anyInitializing = true;
@@ -212,6 +236,7 @@ final class NetworkPriority {
         anyPlaying = true;
       }
     }
+    starvedUrl = anyStarvedUrl;
     starved = anyStarved;
     initializing = anyInitializing;
     neighbourNotReady = anyNeighbourNotReady;

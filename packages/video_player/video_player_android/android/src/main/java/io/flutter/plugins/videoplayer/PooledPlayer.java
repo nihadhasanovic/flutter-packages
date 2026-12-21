@@ -69,6 +69,9 @@ final class PooledPlayer
 
   private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
+  /** Holds this player's reads while its video was left and the playing one is short of buffer. */
+  private final LeftLoadGate leftLoads = new LeftLoadGate();
+
   /** The generation of the prepared video. Main thread. */
   private long generation = -1;
 
@@ -179,6 +182,7 @@ final class PooledPlayer
     vpm.setFile(fileName == null ? "" : fileName);
     if (Vpm.isEnabled()) Vpm.log("prepare id=" + fileName + " pool=" + id + " gen=" + generation);
     player.setPlayWhenReady(false);
+    leftLoads.setLeft(false);
     // The paused-player cap, the cache-aware track selection and the data source follow the video.
     int preloadCapMs = VideoPlayer.resolveLoadControlMs(bufferOptions)[2];
     if (roleAwareLoadControl != null && preloadCapMs > 0) {
@@ -197,7 +201,9 @@ final class PooledPlayer
             : null;
     trackSelections.setVideo(url, cache, bufferOptions);
     mediaSources.setDataSourceFactory(
-        cache != null ? cache : CountingDataSource.wrap(new DefaultDataSource.Factory(context)));
+        leftLoads.wrap(
+            cache != null ? cache : CountingDataSource.wrap(new DefaultDataSource.Factory(context)),
+            url));
     // No stop() in between: a player that goes straight to its next video keeps its decoder.
     player.setMediaSource(mediaSources.createMediaSource(MediaItem.fromUri(uri)));
     player.prepare();
@@ -217,6 +223,7 @@ final class PooledPlayer
               + " vol=" + player.getVolume());
     }
     playRequestedNs = System.nanoTime();
+    leftLoads.setLeft(false);
     // Stopped in the background to free its decoder.
     if (player.getPlaybackState() == Player.STATE_IDLE) {
       player.prepare();
@@ -230,6 +237,10 @@ final class PooledPlayer
 
   void pause() {
     if (Vpm.isEnabled()) Vpm.log("pause id=" + fileName + " pool=" + id);
+    // Played, then paused: the user moved on from it.
+    if (player.getPlayWhenReady()) {
+      leftLoads.setLeft(true);
+    }
     player.pause();
   }
 
@@ -238,6 +249,7 @@ final class PooledPlayer
    * player stops, but keeps its decoder for the next video. The next prepare sets the cap again.
    */
   void park() {
+    leftLoads.setLeft(true);
     player.pause();
     if (roleAwareLoadControl != null) {
       roleAwareLoadControl.setPreloadBufferUs(0);

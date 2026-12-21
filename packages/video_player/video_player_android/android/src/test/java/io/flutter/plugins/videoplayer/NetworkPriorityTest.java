@@ -22,6 +22,7 @@ public final class NetworkPriorityTest {
     NetworkPriority.setInitializingForTest(false);
     NetworkPriority.setFastNetworkForTest(false);
     NetworkPriority.setNeighbourNotReadyForTest(false);
+    NetworkPriority.setStarvedUrlForTest(null);
   }
 
   @Test
@@ -102,6 +103,16 @@ public final class NetworkPriorityTest {
     NetworkPriority.setNeighbourNotReadyForTest(true);
     assertFalse(NetworkPriority.shouldPreloadsWait());
     assertFalse(NetworkPriority.shouldPlayingYield(10_000_000L));
+  }
+
+  @Test
+  public void aLeftVideoWaitsOnlyForAnotherStarvedVideo() {
+    assertFalse(NetworkPriority.shouldLeftVideoWait("a"));
+    NetworkPriority.setForegroundStarvedForTest(true);
+    assertTrue(NetworkPriority.shouldLeftVideoWait("a"));
+    NetworkPriority.setStarvedUrlForTest("b");
+    assertTrue(NetworkPriority.shouldLeftVideoWait("a"));
+    assertFalse(NetworkPriority.shouldLeftVideoWait("b"));
   }
 
   @Test
