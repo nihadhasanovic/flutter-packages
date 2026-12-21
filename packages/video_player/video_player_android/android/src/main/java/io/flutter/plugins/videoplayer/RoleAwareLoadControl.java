@@ -33,6 +33,10 @@ final class RoleAwareLoadControl implements LoadControl {
   // A pooled player's cap follows the video it holds (setPreloadBufferUs); read on its playback
   // thread.
   private volatile long preloadBufferUs;
+  // The paused player the user is on (PooledPlayer.focus) loads as a playing one.
+  private volatile boolean focused;
+  // A paused pooled player still loading toward its first frame, which shows on landing.
+  private volatile boolean loadsFirstFrame;
 
   RoleAwareLoadControl(@NonNull LoadControl delegate, long preloadBufferUs) {
     this.delegate = delegate;
@@ -41,6 +45,14 @@ final class RoleAwareLoadControl implements LoadControl {
 
   void setPreloadBufferUs(long preloadBufferUs) {
     this.preloadBufferUs = preloadBufferUs;
+  }
+
+  void setFocused(boolean focused) {
+    this.focused = focused;
+  }
+
+  void setLoadsFirstFrame(boolean loadsFirstFrame) {
+    this.loadsFirstFrame = loadsFirstFrame;
   }
 
   /**
@@ -52,12 +64,13 @@ final class RoleAwareLoadControl implements LoadControl {
 
   @Override
   public boolean shouldContinueLoading(Parameters parameters) {
-    if (!parameters.playWhenReady) {
+    if (!parameters.playWhenReady && !focused) {
       if (parameters.bufferedDurationUs >= preloadBufferUs) {
         return false;
       }
-      // The video on screen is short of buffer: leave it the bandwidth.
-      if (NetworkPriority.isForegroundStarved()) {
+      // The video on screen is short of buffer: leave it the bandwidth, once this one can show its
+      // first frame.
+      if (NetworkPriority.isForegroundStarved() && !loadsFirstFrame) {
         return false;
       }
     } else if (parameters.bufferedDurationUs

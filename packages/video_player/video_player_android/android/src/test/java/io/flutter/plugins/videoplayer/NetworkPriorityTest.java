@@ -107,12 +107,12 @@ public final class NetworkPriorityTest {
 
   @Test
   public void aLeftVideoWaitsOnlyForAnotherStarvedVideo() {
-    assertFalse(NetworkPriority.shouldLeftVideoWait("a"));
+    assertFalse(NetworkPriority.shouldHeldVideoWait("a"));
     NetworkPriority.setForegroundStarvedForTest(true);
-    assertTrue(NetworkPriority.shouldLeftVideoWait("a"));
+    assertTrue(NetworkPriority.shouldHeldVideoWait("a"));
     NetworkPriority.setStarvedUrlForTest("b");
-    assertTrue(NetworkPriority.shouldLeftVideoWait("a"));
-    assertFalse(NetworkPriority.shouldLeftVideoWait("b"));
+    assertTrue(NetworkPriority.shouldHeldVideoWait("a"));
+    assertFalse(NetworkPriority.shouldHeldVideoWait("b"));
   }
 
   @Test

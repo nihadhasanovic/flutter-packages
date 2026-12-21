@@ -28,8 +28,9 @@ import java.util.Set;
  * <ul>
  *   <li>While a playing player is loading and has less than {@link #STARVED_BUFFER_MS} buffered,
  *       {@link #isForegroundStarved()} is true: paused players stop loading ({@link
- *       RoleAwareLoadControl}), and a left video's segment already downloading stops reading
- *       ({@link LeftLoadGate}).
+ *       RoleAwareLoadControl}), except one still loading toward its first frame, and the
+ *       segment a left video or a video ahead with its first frame is downloading stops reading
+ *       ({@link HeldLoadGate}).
  *   <li>Data-only preloads ({@link ExactHlsSegmentDownloader}) pause between reads while {@link
  *       #shouldPreloadsWait()}: a playing player is starved, or a player is still initializing
  *       (buffering before it was first ready). The video the user lands on is initializing too,
@@ -71,6 +72,11 @@ final class NetworkPriority {
 
   private static final Set<ExoPlayer> players =
       Collections.newSetFromMap(new IdentityHashMap<>());
+  /**
+   * A paused player the user is on, still loading toward its first frame (the app plays it once
+   * ready): it counts as playing. Main thread.
+   */
+  @Nullable private static ExoPlayer focused;
   // Created on first use, so the class loads without a main looper (JVM unit tests).
   @Nullable private static Handler handler;
   private static final Runnable sample = NetworkPriority::sample;
@@ -100,12 +106,25 @@ final class NetworkPriority {
   @MainThread
   static void unregister(@NonNull ExoPlayer player) {
     players.remove(player);
+    if (focused == player) {
+      focused = null;
+    }
     if (players.isEmpty()) {
       starved = false;
       starvedUrl = null;
       initializing = false;
       neighbourNotReady = false;
       playing = false;
+    }
+  }
+
+  /** Marks {@code player} as the one the user is on while it is not playing yet, or unmarks it. */
+  @MainThread
+  static void setFocused(@NonNull ExoPlayer player, boolean isFocused) {
+    if (isFocused) {
+      focused = player;
+    } else if (focused == player) {
+      focused = null;
     }
   }
 
@@ -125,11 +144,11 @@ final class NetworkPriority {
   }
 
   /**
-   * Whether a player whose video {@code url} was left (paused after playing, or parked) should stop
-   * reading: the playing video is short of buffer, and is another one. The same video in another
+   * Whether a player whose video {@code url} is held ({@link HeldLoadGate}) should stop reading: the
+   * playing video is short of buffer, and is another one. The same video in another
    * player waits for this one's segment, which the cache locks while it downloads. Any thread.
    */
-  static boolean shouldLeftVideoWait(@NonNull String url) {
+  static boolean shouldHeldVideoWait(@NonNull String url) {
     return starved && !url.equals(starvedUrl);
   }
 
@@ -215,7 +234,7 @@ final class NetworkPriority {
       final int state = player.getPlaybackState();
       if (!anyStarved
           && isStarved(
-              player.getPlayWhenReady(),
+              player.getPlayWhenReady() || player == focused,
               player.isLoading(),
               state,
               player.getTotalBufferedDuration(),

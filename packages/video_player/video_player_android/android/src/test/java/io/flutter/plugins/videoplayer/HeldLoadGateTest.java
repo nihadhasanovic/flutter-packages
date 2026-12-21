@@ -31,7 +31,7 @@ import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 
 @RunWith(RobolectricTestRunner.class)
-public final class LeftLoadGateTest {
+public final class HeldLoadGateTest {
   private static final String LEFT = "https://cdn.example/left.m3u8";
   private static final String PLAYING = "https://cdn.example/playing.m3u8";
 
@@ -44,6 +44,13 @@ public final class LeftLoadGateTest {
     NetworkPriority.setStarvedUrlForTest(null);
   }
 
+  /** Unregisters {@code player} and lets the sampler see no players and stop, for the next test. */
+  private static void unregister(ExoPlayer player) {
+    NetworkPriority.unregister(player);
+    shadowOf(Looper.getMainLooper())
+        .idleFor(NetworkPriority.SAMPLE_INTERVAL_MS, TimeUnit.MILLISECONDS);
+  }
+
   private static void playingVideoStarved() {
     NetworkPriority.setForegroundStarvedForTest(true);
     NetworkPriority.setStarvedUrlForTest(PLAYING);
@@ -52,21 +59,21 @@ public final class LeftLoadGateTest {
   @Test
   public void aVideoNotLeftReadsAtOnce() throws Exception {
     playingVideoStarved();
-    assertEquals(0, new LeftLoadGate().await(LEFT));
+    assertEquals(0, new HeldLoadGate().await(LEFT));
   }
 
   @Test
   public void aLeftVideoReadsAtOnceWhileThePlayingOneHasBuffer() throws Exception {
-    LeftLoadGate gate = new LeftLoadGate();
-    gate.setLeft(true);
+    HeldLoadGate gate = new HeldLoadGate();
+    gate.setHeld(true);
     assertEquals(0, gate.await(LEFT));
   }
 
   @Test
   public void aLeftVideoReadsAtOnceWhenTheStarvedVideoIsItself() throws Exception {
     // The same video in another player waits for this one's segment (the cache locks it).
-    LeftLoadGate gate = new LeftLoadGate();
-    gate.setLeft(true);
+    HeldLoadGate gate = new HeldLoadGate();
+    gate.setHeld(true);
     NetworkPriority.setForegroundStarvedForTest(true);
     NetworkPriority.setStarvedUrlForTest(LEFT);
     assertEquals(0, gate.await(LEFT));
@@ -74,14 +81,14 @@ public final class LeftLoadGateTest {
 
   @Test
   public void aLeftVideoWaitsUntilPlayedAgain() throws Exception {
-    LeftLoadGate gate = new LeftLoadGate();
-    gate.setLeft(true);
+    HeldLoadGate gate = new HeldLoadGate();
+    gate.setHeld(true);
     playingVideoStarved();
     Future<Long> waited = executor.submit(() -> gate.await(LEFT));
     Thread.sleep(200);
     assertFalse(waited.isDone());
     long clearedAt = System.nanoTime();
-    gate.setLeft(false);
+    gate.setHeld(false);
     assertTrue(waited.get(1, TimeUnit.SECONDS) >= 200);
     // Woken at once: the next look (every 150 ms from the start) would come ~100 ms later.
     assertTrue((System.nanoTime() - clearedAt) / 1_000_000L < 50);
@@ -89,8 +96,8 @@ public final class LeftLoadGateTest {
 
   @Test
   public void aLeftVideoWaitsUntilThePlayingOneHasBuffer() throws Exception {
-    LeftLoadGate gate = new LeftLoadGate();
-    gate.setLeft(true);
+    HeldLoadGate gate = new HeldLoadGate();
+    gate.setHeld(true);
     playingVideoStarved();
     Future<Long> waited = executor.submit(() -> gate.await(LEFT));
     Thread.sleep(300);
@@ -103,7 +110,7 @@ public final class LeftLoadGateTest {
   @Test
   public void readsPassThroughAndALeftVideosReadWaits() throws Exception {
     byte[] bytes = {1, 2, 3, 4};
-    LeftLoadGate gate = new LeftLoadGate();
+    HeldLoadGate gate = new HeldLoadGate();
     DataSource source =
         gate.wrap(() -> new ByteArrayDataSource(bytes), LEFT).createDataSource();
     source.open(new DataSpec(Uri.parse(LEFT)));
@@ -111,15 +118,42 @@ public final class LeftLoadGateTest {
     assertEquals(2, source.read(read, 0, 2));
     assertArrayEquals(new byte[] {1, 2}, read);
 
-    gate.setLeft(true);
+    gate.setHeld(true);
     playingVideoStarved();
     Future<Integer> next = executor.submit(() -> source.read(read, 0, 2));
     Thread.sleep(300);
     assertFalse(next.isDone());
-    gate.setLeft(false);
+    gate.setHeld(false);
     assertEquals(2, (int) next.get(1, TimeUnit.SECONDS));
     assertArrayEquals(new byte[] {3, 4}, read);
     source.close();
+  }
+
+  @Test
+  public void aFocusedPausedPlayerShortOfBufferIsStarved() {
+    ExoPlayer player = mock(ExoPlayer.class);
+    when(player.getPlayWhenReady()).thenReturn(false);
+    when(player.isLoading()).thenReturn(true);
+    when(player.getPlaybackState()).thenReturn(Player.STATE_BUFFERING);
+    when(player.getTotalBufferedDuration()).thenReturn(0L);
+    when(player.getDuration()).thenReturn(10_000L);
+    when(player.getCurrentMediaItem()).thenReturn(MediaItem.fromUri(Uri.parse(PLAYING)));
+    NetworkPriority.register(player);
+    try {
+      shadowOf(Looper.getMainLooper()).idle();
+      assertFalse(NetworkPriority.isForegroundStarved());
+
+      NetworkPriority.setFocused(player, true);
+      shadowOf(Looper.getMainLooper()).idleFor(NetworkPriority.SAMPLE_INTERVAL_MS, TimeUnit.MILLISECONDS);
+      assertTrue(NetworkPriority.isForegroundStarved());
+      assertTrue(NetworkPriority.shouldHeldVideoWait(LEFT));
+
+      NetworkPriority.setFocused(player, false);
+      shadowOf(Looper.getMainLooper()).idleFor(NetworkPriority.SAMPLE_INTERVAL_MS, TimeUnit.MILLISECONDS);
+      assertFalse(NetworkPriority.isForegroundStarved());
+    } finally {
+      unregister(player);
+    }
   }
 
   @Test
@@ -135,10 +169,10 @@ public final class LeftLoadGateTest {
     try {
       shadowOf(Looper.getMainLooper()).idle();
       assertTrue(NetworkPriority.isForegroundStarved());
-      assertFalse(NetworkPriority.shouldLeftVideoWait(PLAYING));
-      assertTrue(NetworkPriority.shouldLeftVideoWait(LEFT));
+      assertFalse(NetworkPriority.shouldHeldVideoWait(PLAYING));
+      assertTrue(NetworkPriority.shouldHeldVideoWait(LEFT));
     } finally {
-      NetworkPriority.unregister(player);
+      unregister(player);
     }
   }
 }

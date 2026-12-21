@@ -66,6 +66,44 @@ public final class RoleAwareLoadControlTest {
   }
 
   @Test
+  public void aPausedPlayerLoadsTowardItsFirstFrameWhileThePlayingOneIsStarved() {
+    LoadControl.Parameters paused = params(false, 0);
+    when(delegate.shouldContinueLoading(paused)).thenReturn(true);
+    NetworkPriority.setForegroundStarvedForTest(true);
+    assertFalse(loadControl.shouldContinueLoading(paused));
+
+    loadControl.setLoadsFirstFrame(true);
+    assertTrue(loadControl.shouldContinueLoading(paused));
+    // Still capped.
+    LoadControl.Parameters atCap = params(false, PRELOAD_BUFFER_US);
+    when(delegate.shouldContinueLoading(atCap)).thenReturn(true);
+    assertFalse(loadControl.shouldContinueLoading(atCap));
+
+    loadControl.setLoadsFirstFrame(false);
+    assertFalse(loadControl.shouldContinueLoading(paused));
+  }
+
+  @Test
+  public void aFocusedPausedPlayerLoadsAsAPlayingOne() {
+    // Past the paused cap, and while the playing video is short of buffer.
+    LoadControl.Parameters aboveCap = params(false, PRELOAD_BUFFER_US + 1);
+    when(delegate.shouldContinueLoading(aboveCap)).thenReturn(true);
+    NetworkPriority.setForegroundStarvedForTest(true);
+    assertFalse(loadControl.shouldContinueLoading(aboveCap));
+
+    loadControl.setFocused(true);
+    assertTrue(loadControl.shouldContinueLoading(aboveCap));
+    // The playing target still applies.
+    LoadControl.Parameters full =
+        params(false, RoleAwareLoadControl.PLAYING_START_BUFFER_US);
+    when(delegate.shouldContinueLoading(full)).thenReturn(true);
+    assertFalse(loadControl.shouldContinueLoading(full));
+
+    loadControl.setFocused(false);
+    assertFalse(loadControl.shouldContinueLoading(aboveCap));
+  }
+
+  @Test
   public void pausedAtOrAboveCapStopsLoadingWithoutAskingDelegate() {
     LoadControl.Parameters above = params(false, PRELOAD_BUFFER_US + 1);
     LoadControl.Parameters atCap = params(false, PRELOAD_BUFFER_US);

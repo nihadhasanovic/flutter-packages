@@ -69,8 +69,11 @@ final class PooledPlayer
 
   private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
-  /** Holds this player's reads while its video was left and the playing one is short of buffer. */
-  private final LeftLoadGate leftLoads = new LeftLoadGate();
+  /** Holds this player's reads while the user is not on it and is on a video short of buffer. */
+  private final HeldLoadGate heldLoads = new HeldLoadGate();
+
+  /** The user is on this video, which is not playing yet ({@link #focus}). Main thread. */
+  private boolean isFocused;
 
   /** The generation of the prepared video. Main thread. */
   private long generation = -1;
@@ -182,7 +185,11 @@ final class PooledPlayer
     vpm.setFile(fileName == null ? "" : fileName);
     if (Vpm.isEnabled()) Vpm.log("prepare id=" + fileName + " pool=" + id + " gen=" + generation);
     player.setPlayWhenReady(false);
-    leftLoads.setLeft(false);
+    heldLoads.setHeld(false);
+    setFocused(false);
+    if (roleAwareLoadControl != null) {
+      roleAwareLoadControl.setLoadsFirstFrame(true);
+    }
     // The paused-player cap, the cache-aware track selection and the data source follow the video.
     int preloadCapMs = VideoPlayer.resolveLoadControlMs(bufferOptions)[2];
     if (roleAwareLoadControl != null && preloadCapMs > 0) {
@@ -201,7 +208,7 @@ final class PooledPlayer
             : null;
     trackSelections.setVideo(url, cache, bufferOptions);
     mediaSources.setDataSourceFactory(
-        leftLoads.wrap(
+        heldLoads.wrap(
             cache != null ? cache : CountingDataSource.wrap(new DefaultDataSource.Factory(context)),
             url));
     // No stop() in between: a player that goes straight to its next video keeps its decoder.
@@ -223,7 +230,8 @@ final class PooledPlayer
               + " vol=" + player.getVolume());
     }
     playRequestedNs = System.nanoTime();
-    leftLoads.setLeft(false);
+    heldLoads.setHeld(false);
+    setFocused(false);
     // Stopped in the background to free its decoder.
     if (player.getPlaybackState() == Player.STATE_IDLE) {
       player.prepare();
@@ -237,11 +245,41 @@ final class PooledPlayer
 
   void pause() {
     if (Vpm.isEnabled()) Vpm.log("pause id=" + fileName + " pool=" + id);
-    // Played, then paused: the user moved on from it.
-    if (player.getPlayWhenReady()) {
-      leftLoads.setLeft(true);
+    // Played or focused, then paused: the user moved on from it.
+    if (player.getPlayWhenReady() || isFocused) {
+      hold();
     }
+    setFocused(false);
     player.pause();
+  }
+
+  /**
+   * The user is on this video, which is not ready to play yet (the app plays it once it is): its
+   * loads go first, as a playing video's do ({@link NetworkPriority}). Paused, it was one of
+   * several players sharing the network with the previous video's segment, and showed its cover
+   * meanwhile. Play, pause, park, prepare and stop end it.
+   */
+  void focus() {
+    if (Vpm.isEnabled()) Vpm.log("focus id=" + fileName + " pool=" + id);
+    heldLoads.setHeld(false);
+    setFocused(true);
+  }
+
+  /** The user is not on this video: it loads only while the one they are on has enough buffer. */
+  private void hold() {
+    heldLoads.setHeld(true);
+    if (roleAwareLoadControl != null) {
+      roleAwareLoadControl.setLoadsFirstFrame(false);
+    }
+  }
+
+  private void setFocused(boolean focused) {
+    if (isFocused == focused) return;
+    isFocused = focused;
+    if (roleAwareLoadControl != null) {
+      roleAwareLoadControl.setFocused(focused);
+    }
+    NetworkPriority.setFocused(player, focused);
   }
 
   /**
@@ -249,7 +287,8 @@ final class PooledPlayer
    * player stops, but keeps its decoder for the next video. The next prepare sets the cap again.
    */
   void park() {
-    leftLoads.setLeft(true);
+    hold();
+    setFocused(false);
     player.pause();
     if (roleAwareLoadControl != null) {
       roleAwareLoadControl.setPreloadBufferUs(0);
@@ -288,6 +327,7 @@ final class PooledPlayer
 
   /** Frees the decoder and the buffered video, as in the background. The next play prepares again. */
   void stop() {
+    setFocused(false);
     player.stop();
   }
 
@@ -412,6 +452,10 @@ final class PooledPlayer
   private void onFirstFrameOnSurface(long shownGeneration) {
     if (shownGeneration != generation) return;
     hasFirstFrame = true;
+    // A video ahead: its first frame shows on landing; the rest of its segment can wait.
+    if (!player.getPlayWhenReady() && !isFocused) {
+      hold();
+    }
     if (Vpm.isEnabled()) {
       Vpm.log(
           "firstFrame id=" + fileName + " sinceCreateMs=" + (SystemClock.elapsedRealtime() - preparedAtMs)

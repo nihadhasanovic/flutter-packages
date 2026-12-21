@@ -17,24 +17,26 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Holds the reads of a pooled player whose video was left (paused after playing, or parked) while
- * the playing video is short of buffer ({@link NetworkPriority#shouldLeftVideoWait}).
+ * Holds the reads of a pooled player the user is not on while the video they are on is short of
+ * buffer ({@link NetworkPriority#shouldHeldVideoWait}): a video left (paused after playing or
+ * focused, or parked), or a video ahead that shows its first frame.
  *
  * <p>The load control stops a paused player only between segments: a left video's segment still
  * downloading went on to its end beside the first segment of the video landed on. Swiped through
  * 0.6-0.35 s apart at 20 Mbit/s, about two such downloads were running at each landing against at
  * most one of the landed video's own, and over half of the bytes were segments of videos already
- * swiped past.
+ * swiped past. A video ahead loads until its first frame, which shows on landing in place of the
+ * cover, and the rest of its segment waits.
  */
 @UnstableApi
-final class LeftLoadGate {
-  private volatile boolean isLeft;
+final class HeldLoadGate {
+  private volatile boolean isHeld;
   private final Object signal = new Object();
 
-  /** Main thread. A video played again or replaced lets its reads go on at once. */
-  void setLeft(boolean left) {
-    isLeft = left;
-    if (!left) {
+  /** Main thread. A video played, landed on or replaced lets its reads go on at once. */
+  void setHeld(boolean held) {
+    isHeld = held;
+    if (!held) {
       synchronized (signal) {
         signal.notifyAll();
       }
@@ -42,18 +44,18 @@ final class LeftLoadGate {
   }
 
   /**
-   * Blocks while the video {@code url} is left and should wait, for at most {@link
+   * Blocks while the video {@code url} is held and should wait, for at most {@link
    * NetworkPriority#MAX_PRELOAD_WAIT_MS}. Returns the time waited. A canceled load is not
    * interrupted (Media3's loader only flags it): it goes on once the player holds another video.
    */
   long await(@NonNull String url) throws InterruptedIOException {
-    if (!isLeft || !NetworkPriority.shouldLeftVideoWait(url)) {
+    if (!isHeld || !NetworkPriority.shouldHeldVideoWait(url)) {
       return 0;
     }
     final long start = System.nanoTime();
     synchronized (signal) {
-      while (isLeft
-          && NetworkPriority.shouldLeftVideoWait(url)
+      while (isHeld
+          && NetworkPriority.shouldHeldVideoWait(url)
           && elapsedMsSince(start) < NetworkPriority.MAX_PRELOAD_WAIT_MS) {
         try {
           signal.wait(NetworkPriority.SAMPLE_INTERVAL_MS);
@@ -99,7 +101,7 @@ final class LeftLoadGate {
     public int read(@NonNull byte[] buffer, int offset, int length) throws IOException {
       long waited = await(url);
       if (waited > 0 && Vpm.isEnabled()) {
-        Vpm.log("leftWait id=" + Uri.parse(url).getLastPathSegment() + " ms=" + waited);
+        Vpm.log("heldWait id=" + Uri.parse(url).getLastPathSegment() + " ms=" + waited);
       }
       return upstream.read(buffer, offset, length);
     }

@@ -126,6 +126,10 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
         player.play();
         result.success(null);
         return;
+      case "focus":
+        player.focus();
+        result.success(null);
+        return;
       case "pause":
         if (player.isPlayingWithSound()) audioOutput.keepAwake();
         player.pause();
