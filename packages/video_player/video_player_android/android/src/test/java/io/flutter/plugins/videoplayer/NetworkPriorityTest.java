@@ -87,6 +87,13 @@ public final class NetworkPriorityTest {
   }
 
   @Test
+  public void aPlayingVideoStalledIsStarvedUntilItPlaysAgain() {
+    // After a stall it resumes at 2 s buffered, over the fast network's 1 s.
+    assertTrue(NetworkPriority.isStarved(true, true, Player.STATE_BUFFERING, 1500, true));
+    assertFalse(NetworkPriority.isStarved(true, true, Player.STATE_READY, 1500, true));
+  }
+
+  @Test
   public void onAFastNetworkPreloadsWaitForAStarvedPlayerOrANeighbourNotReady() {
     NetworkPriority.setFastNetworkForTest(true);
     NetworkPriority.setInitializingForTest(true);

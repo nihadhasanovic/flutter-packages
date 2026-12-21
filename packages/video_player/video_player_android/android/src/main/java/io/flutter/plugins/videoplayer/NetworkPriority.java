@@ -317,10 +317,13 @@ final class NetworkPriority {
       int playbackState,
       long bufferedMs,
       boolean fastNetwork) {
+    // A stalled video resumes only at RoleAwareLoadControl.REBUFFER_RESUME_US, over the fast
+    // network's threshold: between the two it was frozen while its neighbours loaded.
     return playWhenReady
         && isLoading
         && playbackState != Player.STATE_ENDED
         && playbackState != Player.STATE_IDLE
-        && bufferedMs < (fastNetwork ? FAST_NETWORK_STARVED_BUFFER_MS : STARVED_BUFFER_MS);
+        && (playbackState == Player.STATE_BUFFERING
+            || bufferedMs < (fastNetwork ? FAST_NETWORK_STARVED_BUFFER_MS : STARVED_BUFFER_MS));
   }
 }
