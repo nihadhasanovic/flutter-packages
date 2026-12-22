@@ -8,11 +8,13 @@ import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
 import static org.robolectric.Shadows.shadowOf;
 
+import android.app.Activity;
 import android.content.Context;
 import android.net.ConnectivityManager;
 import android.os.Looper;
 import android.util.LongSparseArray;
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
+import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding;
 import io.flutter.plugin.platform.PlatformViewRegistry;
 import io.flutter.plugins.videoplayer.platformview.PlatformVideoViewFactory;
 import io.flutter.plugins.videoplayer.platformview.PlatformViewVideoPlayer;
@@ -202,5 +204,33 @@ public class VideoPlayerPluginTest {
     assertNotNull(answer[0]);
     assertEquals("Success(null)", answer[0].toString());
     verify(connectivity).getRestrictBackgroundStatus();
+  }
+
+  @Test
+  public void readsTheLaunchVideoOnceTheAppsActivityAttachesOnly() {
+    Context context = mock(Context.class);
+    FlutterPlugin.FlutterPluginBinding engine = mock(FlutterPlugin.FlutterPluginBinding.class);
+    when(engine.getApplicationContext()).thenReturn(context);
+    when(engine.getTextureRegistry()).thenReturn(mockTextureRegistry);
+    when(engine.getBinaryMessenger())
+        .thenReturn(mock(io.flutter.plugin.common.BinaryMessenger.class));
+    when(engine.getPlatformViewRegistry()).thenReturn(mockPlatformViewRegistry);
+    VideoPlayerPlugin enginePlugin = new VideoPlayerPlugin();
+
+    enginePlugin.onAttachedToEngine(engine);
+
+    // An engine started in the background (a push message, a widget) has no activity.
+    verify(context, after(300).never()).getFilesDir();
+
+    Activity activity = mock(Activity.class);
+    when(activity.getApplicationContext()).thenReturn(context);
+    ActivityPluginBinding screen = mock(ActivityPluginBinding.class);
+    when(screen.getActivity()).thenReturn(activity);
+
+    enginePlugin.onAttachedToActivity(screen);
+    enginePlugin.onAttachedToActivity(screen);
+
+    verify(context, timeout(2000).atLeastOnce()).getFilesDir();
+    verify(context, after(300).times(1)).getFilesDir();
   }
 }
