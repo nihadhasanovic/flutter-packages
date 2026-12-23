@@ -162,6 +162,14 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
     return dropsSound() || super.isReady();
   }
 
+  // Media3's renderer ends with the last sound its decoder returns. Unheard, there is none: it ends
+  // with the stream, or a muted video that does not loop never ended (a story stayed on its last
+  // frame).
+  @Override
+  public boolean isEnded() {
+    return dropsSound() ? hasReadStreamToEnd() : super.isEnded();
+  }
+
   // With its sound dropped, the renderer has nothing to do, playing or not. Media3 would otherwise
   // wake the playback loop every 10 ms for it.
   @Override
