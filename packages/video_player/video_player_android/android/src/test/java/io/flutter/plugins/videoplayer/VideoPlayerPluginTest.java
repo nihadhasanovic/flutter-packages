@@ -141,12 +141,47 @@ public class VideoPlayerPluginTest {
     final String uri = "https://example.com/video.m3u8";
     final ExactHlsSegmentDownloader downloader = preloadInFlight(uri);
 
+    start(downloader);
+
     plugin.cancelPreload(uri);
     assertFalse(downloader.isCanceled());
-    plugin.handOffPreload(uri);
+    Runnable stop = plugin.handOffPreload(uri);
     shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(VideoPlayerPlugin.HAND_OFF_MS));
 
     assertFalse(downloader.isCanceled());
+
+    // The player leaves the video.
+    stop.run();
+    assertTrue(downloader.isCanceled());
+  }
+
+  /** Marks {@code downloader} as run by a thread: it has no cache, so the download itself fails. */
+  private static void start(ExactHlsSegmentDownloader downloader) {
+    assertThrows(Exception.class, () -> downloader.download(null));
+    assertTrue(downloader.isStarted());
+  }
+
+  @Test
+  public void aRunningPreloadDartDidNotCancel_goesOnForThePlayer() throws Exception {
+    final String uri = "https://example.com/launch.m3u8";
+    final ExactHlsSegmentDownloader downloader = preloadInFlight(uri);
+    start(downloader);
+
+    assertNotNull(plugin.handOffPreload(uri));
+
+    assertTrue(downloader.isHandedOff());
+    assertFalse(downloader.isCanceled());
+  }
+
+  @Test
+  public void aPreloadStillQueuedAsThePlayerPrepares_isDropped() throws Exception {
+    final String uri = "https://example.com/video.m3u8";
+    final ExactHlsSegmentDownloader downloader = preloadInFlight(uri);
+
+    plugin.cancelPreload(uri);
+    assertNull(plugin.handOffPreload(uri));
+
+    assertTrue(downloader.isCanceled());
   }
 
   @Test

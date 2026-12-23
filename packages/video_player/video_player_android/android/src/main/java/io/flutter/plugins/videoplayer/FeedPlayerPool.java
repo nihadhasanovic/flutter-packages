@@ -18,7 +18,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * The feeds' players: a few {@link PooledPlayer}s kept for the app's life, each with its own
@@ -44,8 +44,11 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
 
   private final Context context;
   private final TextureRegistry textures;
-  /** Told each URL a player is about to load, so a canceled preload of it can go on for it. */
-  private final Consumer<String> beforePrepare;
+  /**
+   * Told each URL a player is about to load, so a running preload of it can go on for it. Returns
+   * what stops that preload once the player leaves the video, or null.
+   */
+  private final Function<String, Runnable> takePreload;
   private final MethodChannel channel;
   private final List<PooledPlayer> players = new ArrayList<>();
   private final AudioOutputWarmer audioOutput = new AudioOutputWarmer();
@@ -63,10 +66,10 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
       @NonNull Context context,
       @NonNull BinaryMessenger messenger,
       @NonNull TextureRegistry textures,
-      @NonNull Consumer<String> beforePrepare) {
+      @NonNull Function<String, Runnable> takePreload) {
     this.context = context;
     this.textures = textures;
-    this.beforePrepare = beforePrepare;
+    this.takePreload = takePreload;
     channel = new MethodChannel(messenger, CHANNEL);
     channel.setMethodCallHandler(this);
     context.registerComponentCallbacks(this);
@@ -209,12 +212,12 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
   @SuppressWarnings("unchecked")
   private void prepare(@NonNull PooledPlayer player, @NonNull Map<String, Object> load) {
     String url = (String) load.get("url");
-    beforePrepare.accept(url);
     player.prepare(
         url,
         generation(load),
         bufferOptions((Map<String, Object>) load.get("buffer")),
-        Boolean.TRUE.equals(load.get("mixWithOthers")));
+        Boolean.TRUE.equals(load.get("mixWithOthers")),
+        takePreload.apply(url));
   }
 
   private static long generation(@NonNull Map<String, Object> load) {

@@ -105,6 +105,9 @@ final class PooledPlayer
   /** The video's `mixWithOthers` option: its sound never takes audio focus (chat videos). */
   private boolean mixWithOthers;
 
+  /** Stops the preload that went on for this player's video, if one did. Main thread. */
+  @Nullable private Runnable stopPreload;
+
   PooledPlayer(
       int id,
       @NonNull Context context,
@@ -168,12 +171,17 @@ final class PooledPlayer
   /**
    * Loads {@code url}, paused: the player decodes and shows its first frame at once. {@code
    * bufferOptions} and {@code mixWithOthers} are the video's own, as a per-video player gets them.
+   * {@code stopPreload} stops the preload that goes on for this video, if any: called once the
+   * user leaves it.
    */
   void prepare(
       @NonNull String url,
       long generation,
       @NonNull VideoPlayerBufferOptions bufferOptions,
-      boolean mixWithOthers) {
+      boolean mixWithOthers,
+      @Nullable Runnable stopPreload) {
+    stopPreload();
+    this.stopPreload = stopPreload;
     this.generation = generation;
     this.mixWithOthers = mixWithOthers;
     isReady = false;
@@ -280,11 +288,18 @@ final class PooledPlayer
 
   /** The user moved on from this video: its download closes until they come back to it. */
   private void leave() {
+    stopPreload();
     heldLoads.leave();
     NetworkPriority.setLeft(player, true);
     if (roleAwareLoadControl != null) {
       roleAwareLoadControl.setLoadsFirstFrame(false);
     }
+  }
+
+  private void stopPreload() {
+    if (stopPreload == null) return;
+    stopPreload.run();
+    stopPreload = null;
   }
 
   private void setFocused(boolean focused) {
@@ -341,12 +356,14 @@ final class PooledPlayer
 
   /** Frees the decoder and the buffered video, as in the background. The next play prepares again. */
   void stop() {
+    stopPreload();
     setFocused(false);
     player.stop();
     heldLoads.endVideo();
   }
 
   void release() {
+    stopPreload();
     NetworkPriority.unregister(player);
     player.release();
     heldLoads.endVideo();

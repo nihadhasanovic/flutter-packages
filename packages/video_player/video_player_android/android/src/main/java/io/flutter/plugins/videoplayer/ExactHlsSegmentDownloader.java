@@ -61,6 +61,7 @@ final class ExactHlsSegmentDownloader implements Downloader {
   private final Uri playlistUri;
   private final int segmentCount;
 
+  private volatile boolean started;
   private volatile boolean canceled;
   private volatile boolean handedOff;
   @Nullable private volatile CacheWriter currentWriter;
@@ -83,6 +84,7 @@ final class ExactHlsSegmentDownloader implements Downloader {
     if (canceled) {
       return;
     }
+    started = true;
     final long startMs = SystemClock.elapsedRealtime();
     final boolean vpm = Vpm.isEnabled();
     try {
@@ -234,6 +236,11 @@ final class ExactHlsSegmentDownloader implements Downloader {
     wake();
   }
 
+  /** Whether a thread runs this download, or ran it: until then it waits in a queue. */
+  boolean isStarted() {
+    return started;
+  }
+
   /**
    * The video got a player, which reads the same cache: the download goes on to its end without
    * waiting for the players, as a load of the video on screen. Stopped mid-segment instead, it
@@ -243,6 +250,11 @@ final class ExactHlsSegmentDownloader implements Downloader {
   void handOff() {
     handedOff = true;
     wake();
+  }
+
+  @VisibleForTesting
+  boolean isHandedOff() {
+    return handedOff;
   }
 
   private void wake() {

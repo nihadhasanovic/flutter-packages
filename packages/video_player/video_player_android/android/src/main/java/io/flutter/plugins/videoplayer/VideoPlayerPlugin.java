@@ -514,7 +514,8 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
   /**
    * Downloads the video the app saved for its first screen ({@link LaunchPreload}) as {@link
    * #preloadIntoCache} would, with one segment. Registered as Dart's preloads are, so Dart can
-   * cancel it, a later preload of the same video replaces it, and the video's player takes it over.
+   * cancel it, a later preload of the same video replaces it, and the video's player takes it over
+   * ({@link #handOffPreload}).
    */
   @OptIn(markerClass = UnstableApi.class)
   private void preloadAtLaunch(@NonNull Context context) {
@@ -615,15 +616,34 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
             new CacheDataSink.Factory().setCache(cache).setFragmentSize(PREFETCH_FRAGMENT_BYTES));
   }
 
-  /** A pooled player prepares {@code uri}: its canceled preload, if any, goes on for it. */
+  /**
+   * A pooled player prepares {@code uri}: a preload of it that is running goes on for that player,
+   * just canceled by Dart or not (the launch's own, which Dart does not know: it otherwise waited
+   * for the player, which waited for the part of the cache it was writing). Returns what stops it
+   * once the player leaves the video, or null.
+   *
+   * <p>One still waiting for a thread is dropped, as the player loads the video now. Handed over
+   * too, it started 7-28 s later in fast swiping at 20 Mbit/s, for a video long left, and kept both
+   * threads from the videos ahead.
+   */
   @VisibleForTesting
-  void handOffPreload(@NonNull String uri) {
+  @Nullable
+  @OptIn(markerClass = UnstableApi.class)
+  Runnable handOffPreload(@NonNull String uri) {
     Downloader downloader = handOffs.remove(uri);
-    if (downloader instanceof ExactHlsSegmentDownloader) {
-      ((ExactHlsSegmentDownloader) downloader).handOff();
-    } else if (downloader != null) {
-      downloader.cancel();
+    if (downloader == null) {
+      downloader = preloadDownloadersByUri.remove(uri);
     }
+    if (downloader == null) {
+      return null;
+    }
+    if (!(downloader instanceof ExactHlsSegmentDownloader)
+        || !((ExactHlsSegmentDownloader) downloader).isStarted()) {
+      downloader.cancel();
+      return null;
+    }
+    ((ExactHlsSegmentDownloader) downloader).handOff();
+    return downloader::cancel;
   }
 
   @Override
