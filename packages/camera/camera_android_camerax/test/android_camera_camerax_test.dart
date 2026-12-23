@@ -2724,6 +2724,94 @@ void main() {
       },
     );
 
+    group('startVideoCapturing when a recording is finalized', () {
+      const cameraId = 17;
+      const outputPath = '/temp/REC123.mp4';
+      late AndroidCameraCameraX camera;
+      late MockPendingRecording mockPendingRecording;
+      late MockRecording mockRecording;
+
+      setUp(() {
+        camera = AndroidCameraCameraX();
+        mockPendingRecording = MockPendingRecording();
+        mockRecording = MockRecording();
+
+        // Set directly for test versus calling createCamera.
+        camera.processCameraProvider = MockProcessCameraProvider();
+        camera.recorder = MockRecorder();
+        camera.videoCapture = MockVideoCapture();
+        camera.imageAnalysis = MockImageAnalysis();
+        camera.enableRecordingAudio = false;
+
+        // Ignore setting target rotation for this test; tested separately.
+        camera.captureOrientationLocked = true;
+
+        PigeonOverrides.videoRecordEventListener_new =
+            ({required void Function(VideoRecordEventListener, VideoRecordEvent) onEvent}) {
+              return VideoRecordEventListener.pigeon_detached(onEvent: onEvent);
+            };
+
+        when(
+          camera.processCameraProvider!.isBound(camera.videoCapture!),
+        ).thenAnswer((_) async => true);
+        when(
+          camera.processCameraProvider!.isBound(camera.imageAnalysis!),
+        ).thenAnswer((_) async => false);
+        when(
+          camera.recorder!.prepareRecording(outputPath),
+        ).thenAnswer((_) async => mockPendingRecording);
+        when(
+          mockPendingRecording.asPersistentRecording(),
+        ).thenAnswer((_) async => mockPendingRecording);
+        when(
+          mockPendingRecording.withAudioEnabled(any),
+        ).thenAnswer((_) async => mockPendingRecording);
+      });
+
+      /// Makes the native recording send [events] as soon as it is started.
+      void sendOnStart(List<VideoRecordEvent> events) {
+        when(mockPendingRecording.start(any)).thenAnswer((Invocation invocation) async {
+          final listener = invocation.positionalArguments.first as VideoRecordEventListener;
+          for (final event in events) {
+            listener.onEvent(listener, event);
+          }
+          return mockRecording;
+        });
+      }
+
+      Future<void> startRecording() => camera
+          .startVideoCapturing(const VideoCaptureOptions(cameraId, videoOutputPath: outputPath))
+          .timeout(const Duration(seconds: 1));
+
+      test('before it started, throws and allows starting a new recording', () async {
+        sendOnStart(<VideoRecordEvent>[VideoRecordEventFinalize.pigeon_detached()]);
+
+        await expectLater(
+          startRecording(),
+          throwsA(isA<CameraException>().having((e) => e.code, 'code', 'videoRecordingFailed')),
+        );
+        expect(camera.recording, isNull);
+        expect(camera.pendingRecording, isNull);
+        verify(camera.processCameraProvider!.unbind(<UseCase>[camera.videoCapture!])).called(1);
+
+        sendOnStart(<VideoRecordEvent>[VideoRecordEventStart.pigeon_detached()]);
+        await startRecording();
+        expect(camera.recording, mockRecording);
+      });
+
+      test('that belongs to an earlier camera, starts the new recording', () async {
+        // Disposing a camera finalizes its recording without anyone waiting for it.
+        AndroidCameraCameraX.videoRecordingEventStreamController.add(
+          VideoRecordEventFinalize.pigeon_detached(),
+        );
+        sendOnStart(<VideoRecordEvent>[VideoRecordEventStart.pigeon_detached()]);
+
+        await startRecording();
+
+        expect(camera.recording, mockRecording);
+      });
+    });
+
     test('pauseVideoRecording pauses the recording', () async {
       final camera = AndroidCameraCameraX();
       final recording = MockRecording();

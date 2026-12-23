@@ -112,11 +112,8 @@ class AndroidCameraCameraX extends CameraPlatform {
   final StreamQueue<VideoRecordEvent> videoRecordingEventStreamQueue =
       StreamQueue<VideoRecordEvent>(videoRecordingEventStreamController.stream);
 
-  late final VideoRecordEventListener _videoRecordingEventListener = VideoRecordEventListener(
-    onEvent: (_, VideoRecordEvent event) {
-      videoRecordingEventStreamController.add(event);
-    },
-  );
+  /// Listens to the events of the recording that was started last.
+  late VideoRecordEventListener _videoRecordingEventListener;
 
   /// Whether or not [preview] has been bound to the lifecycle of the camera by
   /// [createCamera].
@@ -1210,6 +1207,17 @@ class AndroidCameraCameraX extends CameraPlatform {
       !enableRecordingAudio,
     );
 
+    // Set by this recording's own finalize event. The queue may still hold the
+    // one of an earlier recording, e.g. of a camera disposed while recording.
+    var isFinalized = false;
+    _videoRecordingEventListener = VideoRecordEventListener(
+      onEvent: (_, VideoRecordEvent event) {
+        if (event is VideoRecordEventFinalize) {
+          isFinalized = true;
+        }
+        videoRecordingEventStreamController.add(event);
+      },
+    );
     recording = await pendingRecording!.start(_videoRecordingEventListener);
 
     if (streamCallback != null) {
@@ -1219,6 +1227,16 @@ class AndroidCameraCameraX extends CameraPlatform {
     // Wait for video recording to start.
     VideoRecordEvent event = await videoRecordingEventStreamQueue.next;
     while (event is! VideoRecordEventStart) {
+      if (isFinalized) {
+        // CameraX never starts this recording, e.g. because the storage is full.
+        recording = null;
+        pendingRecording = null;
+        await _unbindUseCaseFromLifecycle(videoCapture!);
+        throw CameraException(
+          'videoRecordingFailed',
+          'The video recording was finalized before it started.',
+        );
+      }
       event = await videoRecordingEventStreamQueue.next;
     }
   }
