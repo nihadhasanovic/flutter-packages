@@ -37,4 +37,6 @@ public interface VideoPlayerCallbacks {
    * [bitrate] is the declared bitrate of the rendered format in bits per second, or 0.
    */
   void onVideoSizeChanged(int width, int height, int bitrate);
+  /* Called when the player is disposed and the channel is no longer needed. */
+  void onDisposed();
 }

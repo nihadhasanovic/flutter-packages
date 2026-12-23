@@ -302,7 +302,7 @@ abstract class AndroidVideoPlayerApi {
   void dispose(int playerId);
   void setMixWithOthers(bool mixWithOthers);
   void setCacheOptions(CacheOptionsMessage msg);
-  @async
+  @asyncCallback
   void preloadIntoCache(
     String uri,
     int segmentCount,
