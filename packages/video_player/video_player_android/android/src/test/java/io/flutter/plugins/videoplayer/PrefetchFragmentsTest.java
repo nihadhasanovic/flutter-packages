@@ -1,6 +1,7 @@
 package io.flutter.plugins.videoplayer;
 
 import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -10,6 +11,7 @@ import androidx.annotation.Nullable;
 import androidx.media3.common.C;
 import androidx.media3.database.StandaloneDatabaseProvider;
 import androidx.media3.datasource.BaseDataSource;
+import androidx.media3.datasource.ByteArrayDataSource;
 import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.FileDataSource;
 import androidx.media3.datasource.cache.CacheDataSource;
@@ -18,6 +20,7 @@ import androidx.media3.datasource.cache.NoOpCacheEvictor;
 import androidx.media3.datasource.cache.SimpleCache;
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -115,6 +118,25 @@ public final class PrefetchFragmentsTest {
     } finally {
       network.resume.countDown();
       prefetching.join(2000);
+    }
+  }
+
+  /** A playlist fetched ahead into memory is written to the cache without a request. */
+  @Test
+  public void aPlaylistInMemoryIsNotFetchedAgain() throws Exception {
+    Uri playlist = Uri.parse("https://example.com/in_memory.m3u8");
+    byte[] text = "#EXTM3U".getBytes(StandardCharsets.UTF_8);
+    PlaylistMemory.put(playlist, text);
+    try {
+      CacheDataSource source =
+          VideoPlayerPlugin.prefetchCacheDataSourceFactory(
+                  cache, () -> new ByteArrayDataSource("from the network".getBytes()))
+              .createDataSourceForDownloading();
+      new CacheWriter(source, new DataSpec(playlist), null, null).cache();
+
+      assertEquals(text.length, cache.getCachedBytes(playlist.toString(), 0, C.LENGTH_UNSET));
+    } finally {
+      PlaylistMemory.clear();
     }
   }
 

@@ -600,7 +600,8 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
    * The cache source a segment prefetch writes through, in {@link #PREFETCH_FRAGMENT_BYTES} files.
    * No explicit CacheKeyFactory - defaults to URI-based keys, same as
    * CacheDataSourceFactory.createDataSource() (which also passes a null factory), so preload and
-   * playback resolve to identical cache keys.
+   * playback resolve to identical cache keys. Playlists fetched ahead ({@link PlaylistMemory}) come
+   * from memory instead of the network, as a player's do.
    */
   @VisibleForTesting
   @OptIn(markerClass = UnstableApi.class)
@@ -608,7 +609,8 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
       @NonNull SimpleCache cache, @NonNull DataSource.Factory network) {
     return new CacheDataSource.Factory()
         .setCache(cache)
-        .setUpstreamDataSourceFactory(network)
+        .setUpstreamDataSourceFactory(
+            () -> new PlaylistMemory.ServingDataSource(network.createDataSource()))
         .setCacheWriteDataSinkFactory(
             new CacheDataSink.Factory().setCache(cache).setFragmentSize(PREFETCH_FRAGMENT_BYTES));
   }
