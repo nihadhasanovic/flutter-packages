@@ -488,6 +488,17 @@ private let hlsAudioTestURI =
       #expect(player.player.allowsExternalPlayback == true)
       #expect(player.player.usesExternalPlaybackWhileExternalScreenIsActive == true)
     }
+
+    @Test func videoFromTheCacheServerStaysOnTheDevice() throws {
+      let cachedURL = try #require(URL(string: "http://127.0.0.1:12345/video.m3u8"))
+      let player = FVPVideoPlayer(
+        playerItem: StubPlayerItem(),
+        avFactory: StubFVPAVFactory(player: AVPlayer(playerItem: AVPlayerItem(url: cachedURL))),
+        viewProvider: StubViewProvider())
+
+      #expect(player.player.allowsExternalPlayback == false)
+      #expect(player.player.usesExternalPlaybackWhileExternalScreenIsActive == false)
+    }
   #endif
 
   /// Sanity checks a video player playing the given URL with the actual AVPlayer. This is essentially

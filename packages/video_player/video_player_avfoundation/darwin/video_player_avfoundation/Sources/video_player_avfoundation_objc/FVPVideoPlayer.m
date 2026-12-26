@@ -170,9 +170,6 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
 
   _player = [avFactory playerWithPlayerItem:item];
   _player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
-  // An AirPlay TV would load the video itself, which it can't from the cache server on 127.0.0.1.
-  // The picture is drawn by the app, so it stays on this device and only the sound goes to the TV.
-  _player.allowsExternalPlayback = NO;
 
 #if TARGET_OS_IOS
   // Allow the video to follow an AirPlay route to an external device.
@@ -186,8 +183,15 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
   //
   // Verified on an Apple TV: with both set, the receiver plays the stream
   // itself and the local surface is released.
-  _player.allowsExternalPlayback = YES;
-  _player.usesExternalPlaybackWhileExternalScreenIsActive = YES;
+  //
+  // Not a video from the cache server on 127.0.0.1, which the receiver can't reach: its picture
+  // stays on this device.
+  AVAsset *playedAsset = _player.currentItem.asset;
+  BOOL isServedFromCache =
+      [playedAsset isKindOfClass:[AVURLAsset class]] &&
+      [((AVURLAsset *)playedAsset).URL.host isEqualToString:@"127.0.0.1"];
+  _player.allowsExternalPlayback = !isServedFromCache;
+  _player.usesExternalPlaybackWhileExternalScreenIsActive = !isServedFromCache;
 #endif
 
   // Configure output. AVVideoColorPropertiesKey must be declared on the output settings (not on
