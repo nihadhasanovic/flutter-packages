@@ -403,14 +403,22 @@ private let hlsAudioTestURI =
   }
 
   @Test func playingFeedVideoBuffersLittleAtTheStartAndTenSecondsAfterIt() async throws {
-    let item = AVPlayerItem(url: URL(string: mp4TestURI)!)
+    let factory = FVPDefaultAVFactory()
     let player = FVPVideoPlayer(
-      playerItem: StubPlayerItem(),
-      avFactory: StubFVPAVFactory(player: AVPlayer(playerItem: item)),
+      playerItem: playerItem(with: try #require(URL(string: mp4TestURI)), factory: factory),
+      avFactory: factory,
       viewProvider: StubViewProvider())
-    player.eventListener = StubEventListener()
+    let item = try #require(player.player.currentItem)
     player.configureBuffering(
       preloadForwardBufferDuration: 2, automaticallyWaitsToMinimizeStalling: true)
+    // While it loads, the least: it is ready once that much is buffered.
+    #expect(item.preferredForwardBufferDuration == 1)
+
+    let listener = StubEventListener()
+    await withCheckedContinuation { continuation in
+      listener.onInitialized = { continuation.resume() }
+      player.eventListener = listener
+    }
     #expect(item.preferredForwardBufferDuration == 2)
 
     var error: FlutterError?

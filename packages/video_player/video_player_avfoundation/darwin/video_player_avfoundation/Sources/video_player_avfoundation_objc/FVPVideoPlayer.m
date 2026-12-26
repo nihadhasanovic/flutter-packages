@@ -516,6 +516,7 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
   NSAssert(!_isInitialized, @"reportInitializedIfReadyToPlay should only be called once.");
 
   _isInitialized = YES;
+  [self applyForwardBufferForCurrentRole];
   [self.eventListener videoPlayerDidInitializeWithDuration:self.duration
                                                       size:currentItem.presentationSize];
 }
@@ -556,6 +557,11 @@ static const NSTimeInterval FVPPlayingForwardBufferDuration = 10;
 static const NSTimeInterval FVPStartForwardBufferDuration = 4;
 static const NSTimeInterval FVPStartRampDelay = 2;
 
+/// A video counts as ready once this much is buffered, so until then it asks for the least that
+/// AVFoundation accepts (below 1 it uses its own default). Asking for 3 s or more held a video back
+/// until almost all of its first segment had arrived, about a second on a slow connection.
+static const NSTimeInterval FVPLoadingForwardBufferDuration = 1;
+
 /// A stalled video goes on with this much. One second stopped it almost twice as often on a
 /// connection too slow for it, for the same time in all.
 static const NSTimeInterval FVPStalledForwardBufferDuration = 2;
@@ -572,6 +578,8 @@ static const NSTimeInterval FVPStalledForwardBufferDuration = 2;
   NSTimeInterval duration = _isPlaying ? playingDuration : _preloadForwardBufferDuration;
   if (_isStalled) {
     duration = FVPStalledForwardBufferDuration;
+  } else if (!_isInitialized) {
+    duration = FVPLoadingForwardBufferDuration;
   }
   AVPlayerItem *item = _player.currentItem;
   if (item != nil && item.preferredForwardBufferDuration != duration) {
