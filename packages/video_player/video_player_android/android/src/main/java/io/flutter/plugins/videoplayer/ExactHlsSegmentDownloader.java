@@ -5,6 +5,7 @@
 package io.flutter.plugins.videoplayer;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
 import android.net.Uri;
 import android.os.SystemClock;
 
@@ -12,6 +13,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.C;
+import androidx.media3.common.util.NetworkTypeObserver;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.common.util.UriUtil;
 import androidx.media3.datasource.DataSpec;
@@ -117,7 +119,7 @@ final class ExactHlsSegmentDownloader implements Downloader {
       // variant that fits the current bandwidth estimate, else the lowest one. The segments
       // are recorded in CachedSegmentIndex below, so playback's ABR prefers them.
       List<HlsMultivariantPlaylist.Variant> variants = ((HlsMultivariantPlaylist) playlist).variants;
-      long estimate = DefaultBandwidthMeter.getSingletonInstance(context).getBitrateEstimate();
+      long estimate = bitrateEstimate(context);
       int[] bitrates = new int[variants.size()];
       for (int i = 0; i < bitrates.length; i++) {
         bitrates[i] = variants.get(i).format.bitrate;
@@ -261,6 +263,22 @@ final class ExactHlsSegmentDownloader implements Downloader {
     synchronized (waitSignal) {
       waitSignal.notifyAll();
     }
+  }
+
+  /**
+   * The bandwidth meter's estimate. The meter learns the type of network on the main thread, which
+   * a launch keeps busy, and says 1 Mbit/s until then: the lowest quality was downloaded, and the
+   * player then loaded another one. Meanwhile, what it says once it knows.
+   */
+  static long bitrateEstimate(@NonNull Context context) {
+    if (NetworkTypeObserver.getInstance(context).getNetworkType() != C.NETWORK_TYPE_UNKNOWN) {
+      return DefaultBandwidthMeter.getSingletonInstance(context).getBitrateEstimate();
+    }
+    ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
+    boolean isMetered = connectivity == null || connectivity.isActiveNetworkMetered();
+    DefaultBandwidthMeter meter = new DefaultBandwidthMeter.Builder(context).build();
+    meter.setNetworkTypeOverride(isMetered ? C.NETWORK_TYPE_4G : C.NETWORK_TYPE_WIFI);
+    return meter.getBitrateEstimate();
   }
 
   /**
