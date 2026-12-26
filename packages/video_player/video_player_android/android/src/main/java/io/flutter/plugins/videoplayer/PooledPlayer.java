@@ -233,6 +233,7 @@ final class PooledPlayer
     MediaSource.Factory sources =
         Util.inferContentType(uri) == C.CONTENT_TYPE_HLS
             ? new HlsMediaSource.Factory(dataSources)
+                .setExtractorFactory(new SoundFormatFirst())
                 .setPlaylistParserFactory(new PlayedVariantFirst(context, cache, url))
             : mediaSources.setDataSourceFactory(dataSources);
     // No stop() in between: a player that goes straight to its next video keeps its decoder.
