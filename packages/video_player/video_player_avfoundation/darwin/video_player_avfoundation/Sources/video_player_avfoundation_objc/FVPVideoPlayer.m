@@ -95,6 +95,8 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
   // defaults apply unchanged.
   BOOL _hasBufferConfiguration;
   NSTimeInterval _preloadForwardBufferDuration;
+  // Whether a stalled video still waits for data.
+  BOOL _isStalled;
   // Whether the playing video has played long enough for its full forward buffer.
   BOOL _hasPlayedPastStart;
   // Tells a start's ramp apart from the ramps of later starts.
@@ -246,6 +248,10 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
                                              selector:@selector(itemDidAddAccessLogEntry:)
                                                  name:AVPlayerItemNewAccessLogEntryNotification
                                                object:item];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(itemDidStall:)
+                                                 name:AVPlayerItemPlaybackStalledNotification
+                                               object:item];
     _listenersRegistered = YES;
   }
 }
@@ -260,6 +266,23 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
       return;
     }
     [strongSelf reportPresentationSizeForPlayerItem:item];
+  });
+}
+
+/// A stalled video goes on once its forward buffer is full again: with the 10 s of a playing video
+/// that was a pause of 6-12 s on a slow connection. It asks for little until it goes on.
+- (void)itemDidStall:(NSNotification *)notification {
+  // Posted on an arbitrary queue.
+  __weak typeof(self) weakSelf = self;
+  AVPlayerItem *item = notification.object;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    typeof(self) strongSelf = weakSelf;
+    if (strongSelf == nil || strongSelf->_disposed || strongSelf.player.currentItem != item ||
+        item.isPlaybackLikelyToKeepUp) {
+      return;
+    }
+    strongSelf->_isStalled = YES;
+    [strongSelf applyForwardBufferForCurrentRole];
   });
 }
 
@@ -351,6 +374,11 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
   } else if (context == playbackLikelyToKeepUpContext) {
     [self updatePlayingState];
     if ([[_player currentItem] isPlaybackLikelyToKeepUp]) {
+      if (_isStalled) {
+        _isStalled = NO;
+        [self rampForwardBufferAfterStart];
+        [self applyForwardBufferForCurrentRole];
+      }
       [self.eventListener videoPlayerDidEndBuffering];
     } else {
       [self.eventListener videoPlayerDidStartBuffering];
@@ -528,6 +556,10 @@ static const NSTimeInterval FVPPlayingForwardBufferDuration = 10;
 static const NSTimeInterval FVPStartForwardBufferDuration = 4;
 static const NSTimeInterval FVPStartRampDelay = 2;
 
+/// A stalled video goes on with this much. One second stopped it almost twice as often on a
+/// connection too slow for it, for the same time in all.
+static const NSTimeInterval FVPStalledForwardBufferDuration = 2;
+
 /// A feed keeps several players alive around the current video. Without a limit every paused,
 /// preloaded player keeps downloading as much as AVFoundation decides, competing with the video
 /// on screen for bandwidth. While paused, buffer only the preload duration.
@@ -538,6 +570,9 @@ static const NSTimeInterval FVPStartRampDelay = 2;
   NSTimeInterval playingDuration =
       _hasPlayedPastStart ? FVPPlayingForwardBufferDuration : FVPStartForwardBufferDuration;
   NSTimeInterval duration = _isPlaying ? playingDuration : _preloadForwardBufferDuration;
+  if (_isStalled) {
+    duration = FVPStalledForwardBufferDuration;
+  }
   AVPlayerItem *item = _player.currentItem;
   if (item != nil && item.preferredForwardBufferDuration != duration) {
     item.preferredForwardBufferDuration = duration;

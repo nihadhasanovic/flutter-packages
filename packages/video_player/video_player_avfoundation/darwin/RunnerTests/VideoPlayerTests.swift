@@ -425,6 +425,26 @@ private let hlsAudioTestURI =
     #expect(item.preferredForwardBufferDuration == 4)
   }
 
+  @Test func stalledFeedVideoGoesOnWithTwoSeconds() async throws {
+    let item = AVPlayerItem(url: try #require(URL(string: mp4TestURI)))
+    let player = FVPVideoPlayer(
+      playerItem: StubPlayerItem(),
+      avFactory: StubFVPAVFactory(player: AVPlayer(playerItem: item)),
+      viewProvider: StubViewProvider())
+    player.eventListener = StubEventListener()
+    player.configureBuffering(
+      preloadForwardBufferDuration: 3, automaticallyWaitsToMinimizeStalling: true)
+    var error: FlutterError?
+    player.playWithError(&error)
+
+    NotificationCenter.default.post(name: .AVPlayerItemPlaybackStalled, object: item)
+    await withCheckedContinuation { continuation in
+      DispatchQueue.main.async { continuation.resume() }
+    }
+
+    #expect(item.preferredForwardBufferDuration == 2)
+  }
+
   @Test func setPreventsDisplaySleepDuringVideoPlayback() {
     let stubAVFactory = StubFVPAVFactory(player: AVPlayer())
     let player = FVPVideoPlayer(
