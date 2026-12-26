@@ -4,7 +4,9 @@
 
 import AVFoundation
 import Testing
-import video_player_avfoundation_objc
+#if canImport(video_player_avfoundation_objc)
+  import video_player_avfoundation_objc
+#endif
 
 @testable import video_player_avfoundation
 
@@ -68,6 +70,18 @@ final class TestAsset: NSObject, FVPAVAsset {
 
   func tracks(withMediaType mediaType: AVMediaType) -> [AVAssetTrack] {
     return tracks ?? []
+  }
+}
+
+/// A player whose video an AirPlay receiver plays once `startExternalPlayback` was called.
+final class ExternalPlaybackPlayer: AVPlayer {
+  private var isOnReceiver = false
+  override var isExternalPlaybackActive: Bool { isOnReceiver }
+
+  func startExternalPlayback() {
+    willChangeValue(forKey: "externalPlaybackActive")
+    isOnReceiver = true
+    didChangeValue(forKey: "externalPlaybackActive")
   }
 }
 
@@ -290,8 +304,46 @@ final class StubEventListener: NSObject, FVPVideoEventListener {
   func videoPlayerWasDisposed() {}
 }
 
+/// A finished download of the cache server.
+final class StubDownload: URLSessionDataTask, @unchecked Sendable {
+  private let request: URLRequest
+  private let byteCount: Int64
+  override var originalRequest: URLRequest? { request }
+  override var countOfBytesReceived: Int64 { byteCount }
+  override var error: Error? { nil }
+
+  init(request: URLRequest, byteCount: Int64) {
+    self.request = request
+    self.byteCount = byteCount
+  }
+}
+
+final class StubDownloadMetrics: URLSessionTaskMetrics, @unchecked Sendable {
+  private let seconds: TimeInterval
+  override var taskInterval: DateInterval { DateInterval(start: .now, duration: seconds) }
+  override var transactionMetrics: [URLSessionTaskTransactionMetrics] { [] }
+
+  init(seconds: TimeInterval) {
+    self.seconds = seconds
+  }
+}
+
 final class StubTexture: NSObject, FlutterTexture {
   func copyPixelBuffer() -> Unmanaged<CVPixelBuffer>? {
     return nil
+  }
+}
+
+/// A prefetch whose cancel blocks, as one that meets a finishing download does.
+final class BlockedPrefetchTask: NSObject, @unchecked Sendable {
+  let cancelStarted = DispatchSemaphore(value: 0)
+  let unblock = DispatchSemaphore(value: 0)
+  private(set) var cancelledOnMainThread = false
+
+  @objc func cancel() {
+    cancelledOnMainThread = Thread.isMainThread
+    cancelStarted.signal()
+    // Bounded, so that a cancel on the main thread fails the test rather than hang it.
+    _ = unblock.wait(timeout: .now() + 2)
   }
 }

@@ -14,16 +14,10 @@
 // copyPixelBuffer again if nothing new is available, since the engine has undefined behavior when
 // returning NULL.
 @property(nonatomic) CVPixelBufferRef latestPixelBuffer;
-// The time that represents when the next frame displays.
-@property(nonatomic) CFTimeInterval targetTime;
-// Whether to enqueue textureFrameAvailable from copyPixelBuffer.
-@property(nonatomic) BOOL selfRefresh;
-// The time that represents the start of average frame duration measurement.
-@property(nonatomic) CFTimeInterval startTime;
-// The number of frames since the start of average frame duration measurement.
-@property(nonatomic) int framesCount;
-// The latest frame duration since there was significant change.
-@property(nonatomic) CFTimeInterval latestDuration;
+// The time that represents when the next frame displays. Set by draws, read on the main thread too.
+@property(atomic) CFTimeInterval targetTime;
+// When a draw was asked for that hasn't come yet, or 0.
+@property(atomic) CFTimeInterval lastDrawRequest;
 // Whether a new frame needs to be provided to the engine regardless of the current play/pause state
 // (e.g., after a seek while paused). If YES, the display link should continue to run until the next
 // frame is successfully provided.
@@ -46,7 +40,10 @@
     _frameUpdater = frameUpdater;
     _displayLink = displayLink;
     _frameUpdater.displayLink = _displayLink;
-    _selfRefresh = true;
+    __weak typeof(self) weakSelf = self;
+    _frameUpdater.needsDraw = ^BOOL {
+      return [weakSelf shouldRequestDraw];
+    };
 
     // This is to fix 2 bugs: 1. blank video for encrypted video streams on iOS 16
     // (https://github.com/flutter/flutter/issues/111457) and 2. swapped width and height for some
@@ -122,24 +119,58 @@
 
 #pragma mark - FlutterTexture
 
-- (CVPixelBufferRef)copyPixelBuffer {
-  // If the difference between target time and current time is longer than this fraction of frame
-  // duration then reset target time.
-  const float resetThreshold = 0.5;
+/// The time for which a draw at `time` shows its frame, one refresh later.
+///
+/// Ensures video sampling at regular intervals. Draws don't come at exact intervals, so
+/// CACurrentMediaTime returns irregular timestamps, which causes missed video frames. This time
+/// goes on in whole refreshes from the last draw's instead, however many refreshes had no draw. The
+/// range outside of which it starts anew should be narrow enough to make possible lag as small as
+/// possible and at the same time wide enough to avoid too frequent resets, which would lead to
+/// irregular sampling.
+/// TODO: Ideally there would be a targetTimestamp of display link used by the flutter engine.
+/// https://github.com/flutter/flutter/issues/159087
+- (CFTimeInterval)targetTimeForDrawAtTime:(CFTimeInterval)time {
+  const CFTimeInterval longestPause = 0.5;
+  const double resetThreshold = 0.4;
+  CFTimeInterval duration = self.frameUpdater.frameDuration;
+  CFTimeInterval target = self.targetTime;
+  if (duration > 0 && time - target <= longestPause) {
+    target += round((time - target) / duration) * duration;
+    if (fabs(target - time) <= duration * resetThreshold) {
+      return target + duration;
+    }
+  }
+  return time + duration;
+}
 
-  // Ensure video sampling at regular intervals. This function is not called at exact time intervals
-  // so CACurrentMediaTime returns irregular timestamps which causes missed video frames. The range
-  // outside of which targetTime is reset should be narrow enough to make possible lag as small as
-  // possible and at the same time wide enough to avoid too frequent resets which would lead to
-  // irregular sampling.
-  // TODO: Ideally there would be a targetTimestamp of display link used by the flutter engine.
-  // https://github.com/flutter/flutter/issues/159087
+- (BOOL)hasNewFrameForDrawAtTime:(CFTimeInterval)time {
+  // A little later than the draw's own time, so that rounding doesn't put it before the frame.
+  CFTimeInterval target = [self targetTimeForDrawAtTime:time] + 0.0005;
+  return [self.pixelBufferSource
+      hasNewPixelBufferForItemTime:[self.pixelBufferSource itemTimeForHostTime:target]];
+}
+
+/// Whether to ask the engine for a draw at this refresh: only for a new frame, a 30 fps video on a
+/// 60 Hz screen needs every second one. Asked for once until the draw comes, and again after a while,
+/// since a texture off screen isn't drawn.
+- (BOOL)shouldRequestDraw {
+  const CFTimeInterval repeatInterval = 0.25;
+  // How long after the refresh its draw comes, about.
+  const CFTimeInterval drawDelay = 0.002;
+  CFTimeInterval currentTime = CACurrentMediaTime();
+  if (currentTime - self.lastDrawRequest < repeatInterval ||
+      ![self hasNewFrameForDrawAtTime:currentTime + self.frameUpdater.frameDuration + drawDelay]) {
+    return NO;
+  }
+  self.lastDrawRequest = currentTime;
+  return YES;
+}
+
+- (CVPixelBufferRef)copyPixelBuffer {
+  self.lastDrawRequest = 0;
   CFTimeInterval currentTime = CACurrentMediaTime();
   CFTimeInterval duration = self.frameUpdater.frameDuration;
-  if (fabs(self.targetTime - currentTime) > duration * resetThreshold) {
-    self.targetTime = currentTime;
-  }
-  self.targetTime += duration;
+  self.targetTime = [self targetTimeForDrawAtTime:currentTime];
 
   CVPixelBufferRef buffer = NULL;
   CMTime outputItemTime = [self.pixelBufferSource itemTimeForHostTime:self.targetTime];
@@ -162,40 +193,11 @@
     }
   }
 
-  // Calling textureFrameAvailable only from within displayLinkFired would require a non-trivial
-  // solution to minimize missed video frames due to race between displayLinkFired, copyPixelBuffer
-  // and place where is _textureFrameAvailable reset to false in the flutter engine.
-  // TODO: Ideally FlutterTexture would support mode of operation where the copyPixelBuffer is
-  // called always or some other alternative, instead of on demand by calling textureFrameAvailable.
+  // Asking for the next draw only from displayLinkFired would miss frames: its call races with this
+  // one and with the engine's own mark of an available frame.
   // https://github.com/flutter/flutter/issues/159162
-  if (self.displayLink.running && self.selfRefresh) {
-    // The number of frames over which to measure average frame duration.
-    const int windowSize = 10;
-    // If measured average frame duration is shorter than this fraction of frame duration obtained
-    // from display link then rely solely on refreshes from display link.
-    const float durationThreshold = 0.5;
-    // If duration changes by this fraction or more then reset average frame duration measurement.
-    const float resetFraction = 0.01;
-
-    if (fabs(duration - self.latestDuration) >= self.latestDuration * resetFraction) {
-      self.startTime = currentTime;
-      self.framesCount = 0;
-      self.latestDuration = duration;
-    }
-    if (self.framesCount == windowSize) {
-      CFTimeInterval averageDuration = (currentTime - self.startTime) / windowSize;
-      if (averageDuration < duration * durationThreshold) {
-        NSLog(@"Warning: measured average duration between frames is unexpectedly short (%f/%f), "
-              @"please report this to "
-              @"https://github.com/flutter/flutter/issues.",
-              averageDuration, duration);
-        self.selfRefresh = false;
-      }
-      self.startTime = currentTime;
-      self.framesCount = 0;
-    }
-    self.framesCount++;
-
+  if (self.displayLink.running && [self hasNewFrameForDrawAtTime:currentTime + duration]) {
+    self.lastDrawRequest = currentTime;
     dispatch_async(dispatch_get_main_queue(), ^{
       [self.frameUpdater.registry textureFrameAvailable:self.frameUpdater.textureIdentifier];
     });

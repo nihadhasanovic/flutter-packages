@@ -3,9 +3,12 @@
 // found in the LICENSE file.
 
 import AVFoundation
+import SJMediaCacheServer
 import Testing
 @preconcurrency @testable import video_player_avfoundation
-import video_player_avfoundation_objc
+#if canImport(video_player_avfoundation_objc)
+  import video_player_avfoundation_objc
+#endif
 
 #if os(iOS)
   import Flutter
@@ -400,6 +403,57 @@ private let hlsAudioTestURI =
     #expect(inspectableAVPlayer.lastSeekTime == CMTimeMake(value: 1234, timescale: 1000))
   }
 
+  @Test func playingFeedVideoBuffersLittleAtTheStartAndTenSecondsAfterIt() async throws {
+    let factory = FVPDefaultAVFactory()
+    let player = FVPVideoPlayer(
+      playerItem: playerItem(with: try #require(URL(string: mp4TestURI)), factory: factory),
+      avFactory: factory,
+      viewProvider: StubViewProvider())
+    let item = try #require(player.player.currentItem)
+    player.configureBuffering(
+      preloadForwardBufferDuration: 2, automaticallyWaitsToMinimizeStalling: true)
+    // While it loads, the least: it is ready once that much is buffered.
+    #expect(item.preferredForwardBufferDuration == 1)
+
+    let listener = StubEventListener()
+    await withCheckedContinuation { continuation in
+      listener.onInitialized = { continuation.resume() }
+      player.eventListener = listener
+    }
+    #expect(item.preferredForwardBufferDuration == 2)
+
+    var error: FlutterError?
+    player.playWithError(&error)
+    #expect(item.preferredForwardBufferDuration == 4)
+    try await Task.sleep(nanoseconds: 2_300_000_000)
+    #expect(item.preferredForwardBufferDuration == 10)
+
+    player.pauseWithError(&error)
+    #expect(item.preferredForwardBufferDuration == 2)
+    player.playWithError(&error)
+    #expect(item.preferredForwardBufferDuration == 4)
+  }
+
+  @Test func stalledFeedVideoGoesOnWithTwoSeconds() async throws {
+    let item = AVPlayerItem(url: try #require(URL(string: mp4TestURI)))
+    let player = FVPVideoPlayer(
+      playerItem: StubPlayerItem(),
+      avFactory: StubFVPAVFactory(player: AVPlayer(playerItem: item)),
+      viewProvider: StubViewProvider())
+    player.eventListener = StubEventListener()
+    player.configureBuffering(
+      preloadForwardBufferDuration: 3, automaticallyWaitsToMinimizeStalling: true)
+    var error: FlutterError?
+    player.playWithError(&error)
+
+    NotificationCenter.default.post(name: .AVPlayerItemPlaybackStalled, object: item)
+    await withCheckedContinuation { continuation in
+      DispatchQueue.main.async { continuation.resume() }
+    }
+
+    #expect(item.preferredForwardBufferDuration == 2)
+  }
+
   @Test func setPreventsDisplaySleepDuringVideoPlayback() {
     let stubAVFactory = StubFVPAVFactory(player: AVPlayer())
     let player = FVPVideoPlayer(
@@ -434,6 +488,50 @@ private let hlsAudioTestURI =
       // mirrored screen rather than playing the stream itself.
       #expect(player.player.allowsExternalPlayback == true)
       #expect(player.player.usesExternalPlaybackWhileExternalScreenIsActive == true)
+    }
+
+    // An AirPlay receiver loads the video itself, which it can't from the cache server on 127.0.0.1.
+    @Test func cachedVideoGoesOnFromTheInternetOnAnAirPlayReceiver() async throws {
+      let url = try #require(URL(string: hlsTestURI))
+      let cacheManager = VideoPlayerCacheManager()
+      cacheManager.setEnableCache(
+        true, cacheDirectory: NSTemporaryDirectory(), maxCacheBytes: 1 << 20, maxFileBytes: 1 << 20)
+      VideoPlayerCacheManager.cacheServerStartQueue.sync {}
+      let cachedURL = cacheManager.resolvedURL(for: url)
+      #expect(cachedURL.host == "127.0.0.1")
+
+      let avPlayer = ExternalPlaybackPlayer(playerItem: AVPlayerItem(url: cachedURL))
+      let output = TestPixelBufferSource()
+      let player = FVPVideoPlayer(
+        playerItem: StubPlayerItem(),
+        avFactory: StubFVPAVFactory(player: avPlayer, pixelBufferSource: output),
+        viewProvider: StubViewProvider())
+      await withCheckedContinuation { continuation in
+        player.eventListener = StubEventListener(onInitialized: { continuation.resume() })
+      }
+      await withCheckedContinuation { continuation in
+        player.seek(to: 1500) { _ in continuation.resume() }
+      }
+      var error: FlutterError?
+      player.playWithError(&error)
+
+      avPlayer.startExternalPlayback()
+      await withCheckedContinuation { continuation in
+        DispatchQueue.main.async { continuation.resume() }
+      }
+
+      let item = try #require(avPlayer.currentItem)
+      #expect((item.asset as? AVURLAsset)?.url == url)
+      #expect(item.outputs == [output.videoOutput])
+      // It goes on where it was.
+      for _ in 0..<100 where avPlayer.currentTime().seconds < 1.8 {
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(avPlayer.currentTime().seconds >= 1.5)
+      }
+      #expect(avPlayer.currentTime().seconds >= 1.8)
+      #expect(avPlayer.currentItem === item)
+
+      player.disposeWithError(&error)
     }
   #endif
 
@@ -634,6 +732,38 @@ private let hlsAudioTestURI =
     #expect(textureRegistry.textureFrameAvailableCount == 2)
   }
 
+  @Test func drawsAreAskedForOnlyForNewFrames() throws {
+    let textureRegistry = TestTextureRegistry()
+    let stubDisplayLinkFactory = StubFVPDisplayLinkFactory()
+    let mockVideoOutput = TestPixelBufferSource()
+    let videoPlayerPlugin = try createInitializedPlugin(
+      avFactory: StubFVPAVFactory(pixelBufferSource: mockVideoOutput),
+      displayLinkFactory: stubDisplayLinkFactory,
+      textureRegistry: textureRegistry)
+
+    let identifiers = try videoPlayerPlugin.createTexturePlayer(
+      options: CreationOptions(uri: mp4TestURI, httpHeaders: [:]))
+    let player =
+      videoPlayerPlugin.playersByIdentifier[identifiers.playerId] as! FVPTextureBasedVideoPlayer
+
+    // No frame yet.
+    stubDisplayLinkFactory.fireDisplayLink?()
+    #expect(textureRegistry.textureFrameAvailableCount == 0)
+
+    // Asked for once until it is drawn.
+    var bufferRef: CVPixelBuffer?
+    CVPixelBufferCreate(nil, 1, 1, kCVPixelFormatType_32BGRA, nil, &bufferRef)
+    mockVideoOutput.pixelBuffer = bufferRef
+    stubDisplayLinkFactory.fireDisplayLink?()
+    stubDisplayLinkFactory.fireDisplayLink?()
+    #expect(textureRegistry.textureFrameAvailableCount == 1)
+
+    // The refresh after the draw shows the same frame.
+    player.copyPixelBuffer()
+    stubDisplayLinkFactory.fireDisplayLink?()
+    #expect(textureRegistry.textureFrameAvailableCount == 1)
+  }
+
   @Test func videoOutputIsAddedWhenAVPlayerIsInitialized() async throws {
     let realObjectFactory = FVPDefaultAVFactory()
     let videoPlayerPlugin = try createInitializedPlugin(avFactory: realObjectFactory)
@@ -663,6 +793,7 @@ private let hlsAudioTestURI =
       let videoPlayerPlugin = try createInitializedPlugin(avFactory: stubFactory)
 
       try videoPlayerPlugin.setMixWithOthers(true)
+      videoPlayerPlugin.audioSessionQueue.sync {}
       #expect(audioSession.category == .playAndRecord)
       #expect(audioSession.categoryOptions.contains(.defaultToSpeaker))
       #expect(audioSession.categoryOptions.contains(.mixWithOthers))
@@ -677,7 +808,121 @@ private let hlsAudioTestURI =
       let videoPlayerPlugin = try createInitializedPlugin(avFactory: stubFactory)
 
       try videoPlayerPlugin.setMixWithOthers(true)
+      videoPlayerPlugin.audioSessionQueue.sync {}
       #expect(!audioSession.setCategoryCalled)
+    }
+
+    // The audio session calls are synchronous calls to the audio server; they must not run on the
+    // caller's (main) thread, which Flutter draws on.
+    @Test func setMixWithOthersDoesNotTouchTheSessionOnTheCallingThread() throws {
+      let stubFactory = StubFVPAVFactory()
+      let audioSession = TestAudioSession()
+      stubFactory.audioSession = audioSession
+      audioSession.category = .playback
+      let videoPlayerPlugin = try createInitializedPlugin(avFactory: stubFactory)
+      videoPlayerPlugin.audioSessionQueue.sync {}
+
+      videoPlayerPlugin.audioSessionQueue.suspend()
+      try videoPlayerPlugin.setMixWithOthers(true)
+      #expect(!audioSession.categoryOptions.contains(.mixWithOthers))
+      videoPlayerPlugin.audioSessionQueue.resume()
+      videoPlayerPlugin.audioSessionQueue.sync {}
+      #expect(audioSession.categoryOptions.contains(.mixWithOthers))
+    }
+  #endif
+
+  // The cache server can deadlock while it cancels a prefetch, so the caller (the main thread) must
+  // not wait for it.
+  @Test func cancelPreloadDoesNotWaitForTheCacheServer() throws {
+    let uri = hlsTestURI
+    let task = BlockedPrefetchTask()
+    let cacheManager = VideoPlayerCacheManager()
+    cacheManager.setValue(
+      NSMutableDictionary(object: task, forKey: uri as NSString), forKey: "prefetchTasksByURL")
+
+    cacheManager.cancelPreload(forURL: uri)
+
+    #expect(task.cancelStarted.wait(timeout: .now() + 5) == .success)
+    #expect(!task.cancelledOnMainThread)
+    task.unblock.signal()
+  }
+
+  // The server's start waits for its listener without a time limit, so it must not run on the
+  // caller (the main thread).
+  @Test func cacheServerStartsOffTheCallingThread() throws {
+    let url = try #require(URL(string: hlsTestURI))
+    let startQueue = VideoPlayerCacheManager.cacheServerStartQueue
+    startQueue.suspend()
+    let cacheManager = VideoPlayerCacheManager()
+    cacheManager.setEnableCache(
+      true, cacheDirectory: NSTemporaryDirectory(), maxCacheBytes: 1 << 20, maxFileBytes: 1 << 20)
+
+    // Until it listens, players and preloads skip the cache.
+    #expect(cacheManager.resolvedURL(for: url) == url)
+    var preloadCompleted = false
+    cacheManager.preloadURL(hlsTestURI, segmentCount: 1, httpHeaders: [:]) { _ in
+      preloadCompleted = true
+    }
+    #expect(preloadCompleted)
+
+    startQueue.resume()
+    startQueue.sync {}
+    // Not on the Wi-Fi address, which goes away with the Wi-Fi.
+    #expect(cacheManager.resolvedURL(for: url).host == "127.0.0.1")
+  }
+
+  // MARK: - Throughput Estimate Tests
+
+  @Test func aVideoUsesUpToSixtyPercentOfTheEstimate() {
+    #expect(
+      VideoPlayerCacheManager.indexOfPreferredVariant(
+        withBandwidths: [3_900_000, 2_100_000, 1_100_000],
+        averageBandwidths: [2_600_000, 1_400_000, 800_000],
+        estimatedBitsPerSecond: 3_500_000, networkKind: .unconstrained) == 1)
+  }
+
+  /// Two downloads of 0.5 MB side by side in 2 s: 4 Mbit/s, though each alone shows 2.
+  private func measureTwoDownloadsSideBySide() async throws {
+    VideoPlayerCacheManager.cacheServerStartQueue.sync {}
+    // The estimate starts anew once the kind of network is known.
+    try await Task.sleep(nanoseconds: 500_000_000)
+    let server = SJMediaCacheServer.shared()
+    let request = NSMutableURLRequest(url: try #require(URL(string: "https://example.com/1.ts")))
+    server.requestHandler?(request)
+    for _ in 0..<2 {
+      _ = server.writeDataEncryptor?(request as URLRequest, 0, Data(count: 500_000))
+    }
+    server.metricsHandler?(
+      URLSession.shared, StubDownload(request: request as URLRequest, byteCount: 500_000),
+      StubDownloadMetrics(seconds: 2))
+  }
+
+  @Test func downloadsSideBySideAreMeasuredTogether() async throws {
+    let cacheManager = VideoPlayerCacheManager()
+    try await measureTwoDownloadsSideBySide()
+    #expect(cacheManager.estimatedBitsPerSecond == 4_000_000)
+  }
+
+  #if os(iOS)
+    @Test func theNextLaunchStartsWithTheEstimate() async throws {
+      let key = "FVPVideoPlayerSavedThroughputEstimate"
+      let cacheManager = VideoPlayerCacheManager()
+      try await measureTwoDownloadsSideBySide()
+      NotificationCenter.default.post(
+        name: UIApplication.didEnterBackgroundNotification, object: nil)
+
+      let saved = try #require(UserDefaults.standard.array(forKey: key))
+      let rawKind = try #require(saved[1] as? Int)
+      let kind = try #require(FVPNetworkKind(rawValue: rawKind))
+      #expect(VideoPlayerCacheManager.savedEstimate(for: kind) == 4_000_000)
+      let other: FVPNetworkKind = kind == .expensive ? .unconstrained : .expensive
+      #expect(VideoPlayerCacheManager.savedEstimate(for: other) == 0)
+      #expect(cacheManager.estimatedBitsPerSecond == 4_000_000)
+
+      UserDefaults.standard.set(
+        [4_000_000, kind.rawValue, Date(timeIntervalSinceNow: -31 * 60)], forKey: key)
+      #expect(VideoPlayerCacheManager.savedEstimate(for: kind) == 0)
+      UserDefaults.standard.removeObject(forKey: key)
     }
   #endif
 

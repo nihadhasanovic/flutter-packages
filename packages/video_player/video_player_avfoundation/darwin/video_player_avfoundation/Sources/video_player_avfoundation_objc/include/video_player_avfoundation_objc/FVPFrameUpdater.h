@@ -24,6 +24,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// The time interval between screen refresh updates. Display link duration is in an undefined state
 /// until displayLinkFired is called at least once so it should not be used directly.
 @property(atomic) CFTimeInterval frameDuration;
+/// Whether a draw is needed at the next refresh. If nil, one is asked for at every refresh.
+@property(nonatomic, copy, nullable) BOOL (^needsDraw)(void);
 
 /// Initializes a new instance of FVPFrameUpdater with the given Flutter texture registry.
 - (FVPFrameUpdater *)initWithRegistry:(NSObject<FlutterTextureRegistry> *)registry;

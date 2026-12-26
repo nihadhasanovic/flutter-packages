@@ -46,6 +46,14 @@ NS_SWIFT_NAME(VideoPlayerCacheManager)
 /// `url` unchanged.
 - (NSURL *)resolvedURLForURL:(NSURL *)url NS_SWIFT_NAME(resolvedURL(for:));
 
+/// Returns the internet URL that `resolvedURLForURL:` turned into `url`, or `url` itself when it is
+/// not one of the local proxy.
++ (NSURL *)internetURLForResolvedURL:(NSURL *)url;
+
+/// The serial queue the local cache server is set up and started on, never the main thread. Exposed
+/// for tests.
+@property(class, nonatomic, readonly) dispatch_queue_t cacheServerStartQueue;
+
 /// Warms the shared disk cache for `uri` without creating an AVPlayerItem or allocating a
 /// decoder. `completion` is invoked with a non-nil error only on failure.
 - (void)preloadURL:(NSString *)uri
@@ -56,9 +64,16 @@ NS_SWIFT_NAME(VideoPlayerCacheManager)
 
 - (void)cancelPreloadForURL:(NSString *)uri NS_SWIFT_NAME(cancelPreload(forURL:));
 
+/// The estimated throughput in bits per second, 0 while unknown. Exposed for tests.
+@property(nonatomic, readonly) double estimatedBitsPerSecond;
+
+/// The estimate of the last session if it is recent and of a network of the same kind, else 0.
++ (double)savedEstimateForNetworkKind:(FVPNetworkKind)kind
+    NS_SWIFT_NAME(savedEstimate(for:));
+
 /// Index of the HLS variant to proxy and cache, given each variant's peak `BANDWIDTH` and
 /// `AVERAGE-BANDWIDTH` (0 when absent) in playlist order. Picks the highest variant whose
-/// average bandwidth fits 80% of the estimate; the highest variant while nothing is measured
+/// average bandwidth fits 60% of the estimate; the highest variant while nothing is measured
 /// yet; the lowest variant in Low Data Mode or when nothing fits.
 + (NSInteger)indexOfPreferredVariantWithBandwidths:(NSArray<NSNumber *> *)bandwidths
                                  averageBandwidths:(NSArray<NSNumber *> *)averageBandwidths

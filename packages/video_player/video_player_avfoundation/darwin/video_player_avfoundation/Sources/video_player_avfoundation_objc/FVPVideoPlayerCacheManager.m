@@ -12,8 +12,14 @@
 @import Network;
 @import QuartzCore;
 #import <os/lock.h>
+#import <stdatomic.h>
+#if TARGET_OS_IOS
+#import <UIKit/UIKit.h>
+#endif
 
 #import <SJMediaCacheServer/MCSAssetManager.h>
+#import <SJMediaCacheServer/MCSCacheManager.h>
+#import <SJMediaCacheServer/MCSURL.h>
 #import <SJMediaCacheServer/SJMediaCacheServer.h>
 
 os_log_t FVPVideoPipelineLog(void) {
@@ -33,6 +39,20 @@ static BOOL FVPURLIsCacheableRemoteResource(NSURL *url) {
   return [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
 }
 
+/// Cancels a prefetch on a global queue, never on the calling (main) thread. SJMediaCacheServer
+/// takes its reader locks in one order to cancel and in the opposite order when a download of
+/// that prefetch ends: a cancel that met one on the main thread froze the app until iOS killed it.
+/// Off the main thread such a collision holds up that prefetch only.
+static void FVPCancelPrefetchTask(id<MCSPrefetchTask> _Nullable task) {
+  if (task == nil) {
+    return;
+  }
+  // A player for the same video often follows, and reads what the prefetch has written so far.
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    [task cancel];
+  });
+}
+
 /// Bumped whenever the variant selection policy changes in a way that makes previously cached
 /// assets undesirable. SJMediaCacheServer pins the variant it selected for an asset when it first
 /// writes the asset's proxy playlist, so assets cached under an older policy would keep their old
@@ -46,15 +66,28 @@ static NSString *const FVPVariantPolicyVersionKey = @"FVPVideoPlayerCacheVariant
 /// used for the throughput estimate.
 static int64_t const FVPMinBytesForThroughputSample = 200 * 1024;
 
+/// Request property: the bytes received by all downloads when this one began.
+static NSString *const FVPReceivedBytesAtStartKey = @"FVPReceivedBytesAtStart";
+
 /// Only this share of the estimated throughput is considered available for one video, to leave
 /// room for estimate errors and for prefetches running in parallel.
-static double const FVPBandwidthFraction = 0.8;
+static double const FVPBandwidthFraction = 0.6;
+
+/// The estimate the app went to the background with, for the first videos of the next launch: until
+/// something is measured they load the highest variant, on a slow connection for 10 s and more.
+static NSString *const FVPSavedEstimateKey = @"FVPVideoPlayerSavedThroughputEstimate";
+static NSTimeInterval const FVPSavedEstimateMaxAge = 30 * 60;
 
 /// Cached assets not read for this long are evicted.
 static NSTimeInterval const FVPCacheMaxDiskAge = 7 * 24 * 60 * 60;
 
 /// The cache shrinks to keep at least this much free disk space on the device.
 static NSUInteger const FVPCacheReservedFreeDiskSpace = 512 * 1024 * 1024;
+
+/// How often SJMediaCacheServer checks the cache's size and age limits. Each check reads the
+/// attributes of every cached file, about 2.5 s of CPU on an iPhone 13 used for a day, and its
+/// default is every 30 s. Running out of space still trims at once.
+static NSTimeInterval const FVPCacheCheckInterval = 5 * 60;
 
 /// Prefetch (cache warming) tasks allowed to run at once. SJMediaCacheServer defaults to 1, which
 /// cannot keep a data window of 6-8 videos warm ahead of a user swiping every few seconds.
@@ -73,9 +106,17 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
   /// Exponentially weighted moving average of upstream throughput, in bits per second. 0 while
   /// unknown. Guarded by _networkLock.
   double _estimatedBitsPerSecond;
+  /// What all downloads of the cache server received since the app started.
+  atomic_llong _receivedBytes;
   /// Guarded by _networkLock.
   FVPNetworkKind _networkKind;
+  /// Whether the kind of network was not known yet since the app started. Guarded by _networkLock.
+  BOOL _isFirstNetwork;
   nw_path_monitor_t _pathMonitor;
+  /// Whether SJMediaCacheServer's local server listens. Set on cacheServerStartQueue.
+  atomic_bool _cacheServerRunning;
+  /// Whether a start is queued or running, so that one that hangs is not queued again.
+  atomic_bool _cacheServerStarting;
 }
 
 - (instancetype)init {
@@ -83,27 +124,67 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
   if (self) {
     _networkLock = OS_UNFAIR_LOCK_INIT;
     _networkKind = FVPNetworkKindUnknown;
-    // Leave enableAirPlaySupport at its library default (YES, i.e. proxy served from the
-    // device's real LAN IP rather than localhost). HLSAssetParser's hls_restoreOriginalUrl:
-    // (used to resolve variant/nested playlist URLs back out of an already-proxied HLS
-    // playlist) only recognizes the literal string "localhost" or the actual resolved LAN IP
-    // as proxy host prefixes -- it has no case for the literal "127.0.0.1" that
-    // SJMediaCacheServer.m falls back to when AirPlay support is disabled. Forcing
-    // localhost-only here breaks HLS (m3u8) caching, even though simple FILE-asset caching
-    // still works.
+    _isFirstNetwork = YES;
     _videoPlayerOptions = [[FVPVideoPlayerOptions alloc] init];
     _prefetchTasksByURL = [NSMutableDictionary dictionary];
 
-    SJMediaCacheServer *server = SJMediaCacheServer.shared;
-    server.maxConcurrentPrefetchCount = FVPMaxConcurrentPrefetchCount;
-    server.cacheMaxDiskAge = FVPCacheMaxDiskAge;
-    server.cacheReservedFreeDiskSpace = FVPCacheReservedFreeDiskSpace;
-
     [self startNetworkMonitoring];
-    [self installVariantSelection];
-    [self purgeCacheFromOlderVariantPolicyIfNeeded];
+#if TARGET_OS_IOS
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(saveEstimate)
+                                                 name:UIApplicationDidEnterBackgroundNotification
+                                               object:nil];
+#endif
+    // The first use of SJMediaCacheServer opens its database and counts its rows, which ran on the
+    // main thread at plugin registration, during launch.
+    dispatch_async(FVPVideoPlayerCacheManager.cacheServerStartQueue, ^{
+      SJMediaCacheServer *server = SJMediaCacheServer.shared;
+      // Listens on 127.0.0.1. The library's default, the Wi-Fi address (for AirPlay), is gone once
+      // the Wi-Fi is, and every device in the same network could use the server.
+      server.enableAirPlaySupport = NO;
+      server.maxConcurrentPrefetchCount = FVPMaxConcurrentPrefetchCount;
+      server.cacheMaxDiskAge = FVPCacheMaxDiskAge;
+      server.cacheReservedFreeDiskSpace = FVPCacheReservedFreeDiskSpace;
+      MCSCacheManager.shared.checkInterval = FVPCacheCheckInterval;
+      [self installVariantSelection];
+      [self purgeCacheFromOlderVariantPolicyIfNeeded];
+    });
+    [self startCacheServerIfNeeded];
   }
   return self;
+}
+
++ (dispatch_queue_t)cacheServerStartQueue {
+  static dispatch_queue_t queue;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    queue = dispatch_queue_create("video_player.cache_server_start",
+                                  dispatch_queue_attr_make_with_qos_class(
+                                      DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+  });
+  return queue;
+}
+
+/// Starts SJMediaCacheServer's local server on cacheServerStartQueue. Its start waits for the
+/// listener without a time limit, which blocked the main thread at the first player or preload.
+/// Until it listens, players and preloads skip the cache; the next one tries a failed start again.
+- (void)startCacheServerIfNeeded {
+  if (atomic_load(&_cacheServerRunning) || atomic_exchange(&_cacheServerStarting, true)) {
+    return;
+  }
+  __weak typeof(self) weakSelf = self;
+  dispatch_async(FVPVideoPlayerCacheManager.cacheServerStartQueue, ^{
+    // SJMediaCacheServer has no start call: asking for a proxy URL starts the server, and the URL
+    // comes back unchanged when that failed.
+    NSURL *probe = [NSURL URLWithString:@"https://localhost/start.m3u8"];
+    BOOL running = ![[SJMediaCacheServer.shared proxyURLFromURL:probe] isEqual:probe];
+    typeof(self) strongSelf = weakSelf;
+    if (strongSelf == nil) {
+      return;
+    }
+    atomic_store(&strongSelf->_cacheServerRunning, running);
+    atomic_store(&strongSelf->_cacheServerStarting, false);
+  });
 }
 
 - (void)dealloc {
@@ -160,6 +241,26 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
         return selected;
       };
 
+  // Downloads running side by side share the connection: measured alone, each of three shows a third
+  // of it. So a download counts everything that arrived while it ran.
+  SJMediaCacheServer.shared.requestHandler = ^(NSMutableURLRequest *request) {
+    typeof(self) strongSelf = weakSelf;
+    if (strongSelf != nil) {
+      [NSURLProtocol setProperty:@(atomic_load(&strongSelf->_receivedBytes))
+                          forKey:FVPReceivedBytesAtStartKey
+                       inRequest:request];
+    }
+  };
+  // The library's only callback for received data. The data is stored as it is.
+  SJMediaCacheServer.shared.writeDataEncryptor =
+      ^NSData *(NSURLRequest *request, NSUInteger offset, NSData *data) {
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf != nil) {
+          atomic_fetch_add(&strongSelf->_receivedBytes, (long long)data.length);
+        }
+        return data;
+      };
+
   SJMediaCacheServer.shared.metricsHandler =
       ^(NSURLSession *session, NSURLSessionTask *task, NSURLSessionTaskMetrics *metrics) {
         int64_t bytes = task.countOfBytesReceived;
@@ -178,10 +279,16 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
         }
         os_log_debug(FVPVideoPipelineLog(), "upstream file=%{public}@ bytes=%lld ms=%.0f",
                      task.originalRequest.URL.lastPathComponent, bytes, seconds * 1000);
-        if (task.error != nil || bytes < FVPMinBytesForThroughputSample || seconds <= 0.02) {
+        typeof(self) strongSelf = weakSelf;
+        NSNumber *receivedAtStart =
+            [NSURLProtocol propertyForKey:FVPReceivedBytesAtStartKey inRequest:task.originalRequest];
+        if (strongSelf == nil || receivedAtStart == nil || seconds <= 0.02) {
           return;
         }
-        [weakSelf addThroughputSampleBitsPerSecond:(double)bytes * 8.0 / seconds];
+        int64_t arrived = atomic_load(&strongSelf->_receivedBytes) - receivedAtStart.longLongValue;
+        if (arrived >= FVPMinBytesForThroughputSample) {
+          [strongSelf addThroughputSampleBitsPerSecond:(double)arrived * 8.0 / seconds];
+        }
       };
 }
 
@@ -237,11 +344,38 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
   os_log_debug(FVPVideoPipelineLog(), "bw sample=%.0f est=%.0f", sample, estimate);
 }
 
+- (double)estimatedBitsPerSecond {
+  double estimate = 0;
+  FVPNetworkKind kind = FVPNetworkKindUnknown;
+  [self readEstimate:&estimate kind:&kind];
+  return estimate;
+}
+
 - (void)readEstimate:(double *)estimate kind:(FVPNetworkKind *)kind {
   os_unfair_lock_lock(&_networkLock);
   *estimate = _estimatedBitsPerSecond;
   *kind = _networkKind;
   os_unfair_lock_unlock(&_networkLock);
+}
+
+- (void)saveEstimate {
+  double estimate = 0;
+  FVPNetworkKind kind = FVPNetworkKindUnknown;
+  [self readEstimate:&estimate kind:&kind];
+  if (estimate > 0) {
+    [NSUserDefaults.standardUserDefaults setObject:@[ @(estimate), @(kind), NSDate.date ]
+                                            forKey:FVPSavedEstimateKey];
+  }
+}
+
+/// The estimate of the last session if it is recent and of a network of the same kind, else 0.
++ (double)savedEstimateForNetworkKind:(FVPNetworkKind)kind {
+  NSArray *saved = [NSUserDefaults.standardUserDefaults arrayForKey:FVPSavedEstimateKey];
+  if (saved.count != 3 || [saved[1] integerValue] != kind) {
+    return 0;
+  }
+  NSTimeInterval age = -[(NSDate *)saved[2] timeIntervalSinceNow];
+  return age >= 0 && age < FVPSavedEstimateMaxAge ? [saved[0] doubleValue] : 0;
 }
 
 - (void)startNetworkMonitoring {
@@ -268,7 +402,11 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
     strongSelf->_networkKind = kind;
     // Throughput measured on the previous network says nothing about the new one.
     if (changed) {
-      strongSelf->_estimatedBitsPerSecond = 0;
+      strongSelf->_estimatedBitsPerSecond =
+          strongSelf->_isFirstNetwork
+              ? [FVPVideoPlayerCacheManager savedEstimateForNetworkKind:kind]
+              : 0;
+      strongSelf->_isFirstNetwork = NO;
     }
     os_unfair_lock_unlock(&strongSelf->_networkLock);
     // Cellular paths report updates every few seconds without a change of kind.
@@ -306,13 +444,18 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
   self.videoPlayerOptions.cacheDirectory = cacheDirectory;
   self.videoPlayerOptions.maxCacheBytes = maxCacheBytes;
   self.videoPlayerOptions.maxFileBytes = maxFileBytes;
-  SJMediaCacheServer.shared.cacheMaxDiskSize = maxCacheBytes;
+  dispatch_async(FVPVideoPlayerCacheManager.cacheServerStartQueue, ^{
+    SJMediaCacheServer.shared.cacheMaxDiskSize = maxCacheBytes;
+  });
 }
 
 - (NSURL *)resolvedURLForURL:(NSURL *)url {
   NSURL *resolvedURL = url;
   BOOL cacheable = self.videoPlayerOptions.enableCache && FVPURLIsCacheableRemoteResource(url);
-  if (cacheable) {
+  if (cacheable && !atomic_load(&_cacheServerRunning)) {
+    // proxyURLFromURL: would start the server on this (main) thread.
+    [self startCacheServerIfNeeded];
+  } else if (cacheable) {
     NSURL *proxyURL = [SJMediaCacheServer.shared proxyURLFromURL:url];
     if (proxyURL) {
       resolvedURL = proxyURL;
@@ -327,6 +470,10 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
   return resolvedURL;
 }
 
++ (NSURL *)internetURLForResolvedURL:(NSURL *)url {
+  return [MCSURL.shared restoreURLFromProxyURL:url];
+}
+
 // Warms the shared SJMediaCacheServer disk cache for `uri` without creating an AVPlayerItem or
 // allocating a decoder: prefetch writes into the exact same cache resolvedURLForURL: reads from
 // (same original URL, same proxy/cache-key resolution), so a subsequent player is a cache hit.
@@ -339,6 +486,12 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
     completion(nil);
     return;
   }
+  if (!atomic_load(&_cacheServerRunning)) {
+    // A prefetch would start the server on this (main) thread.
+    [self startCacheServerIfNeeded];
+    completion(nil);
+    return;
+  }
 
   for (NSString *field in httpHeaders) {
     [SJMediaCacheServer.shared setHTTPHeaderField:field
@@ -347,7 +500,7 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
                                             ofType:MCSDataTypeHLS];
   }
 
-  [self.prefetchTasksByURL[uri] cancel];
+  FVPCancelPrefetchTask(self.prefetchTasksByURL[uri]);
   __weak typeof(self) weakSelf = self;
   CFTimeInterval start = CACurrentMediaTime();
   NSString *file = assetURL.lastPathComponent;
@@ -383,7 +536,7 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
 }
 
 - (void)cancelPreloadForURL:(NSString *)uri {
-  [self.prefetchTasksByURL[uri] cancel];
+  FVPCancelPrefetchTask(self.prefetchTasksByURL[uri]);
   [self.prefetchTasksByURL removeObjectForKey:uri];
 }
 

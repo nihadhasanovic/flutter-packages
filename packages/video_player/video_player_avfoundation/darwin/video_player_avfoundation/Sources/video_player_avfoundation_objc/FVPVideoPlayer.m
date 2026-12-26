@@ -16,6 +16,7 @@ static void *statusContext = &statusContext;
 static void *playbackLikelyToKeepUpContext = &playbackLikelyToKeepUpContext;
 static void *rateContext = &rateContext;
 static void *presentationSizeContext = &presentationSizeContext;
+static void *externalPlaybackActiveContext = &externalPlaybackActiveContext;
 
 /// Queue for reading AVPlayerItem.accessLog off the main thread.
 static dispatch_queue_t FVPAccessLogQueue(void) {
@@ -74,6 +75,7 @@ static void FVPRemoveKeyValueObservers(NSObject *observer,
 static NSDictionary<NSString *, NSValue *> *FVPGetPlayerObservations(void) {
   return @{
     @"rate" : [NSValue valueWithPointer:rateContext],
+    @"externalPlaybackActive" : [NSValue valueWithPointer:externalPlaybackActiveContext],
   };
 }
 
@@ -95,6 +97,12 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
   // defaults apply unchanged.
   BOOL _hasBufferConfiguration;
   NSTimeInterval _preloadForwardBufferDuration;
+  // Whether a stalled video still waits for data.
+  BOOL _isStalled;
+  // Whether the playing video has played long enough for its full forward buffer.
+  BOOL _hasPlayedPastStart;
+  // Tells a start's ramp apart from the ramps of later starts.
+  NSUInteger _startGeneration;
 }
 
 - (instancetype)initWithPlayerItem:(NSObject<FVPAVPlayerItem> *)item
@@ -243,20 +251,60 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
     // If the item is already ready to play, ensure that the intialized event is sent first.
     [self reportStatusForPlayerItem:item];
     // Set up all necessary observers to report video events.
-    FVPRegisterKeyValueObservers(self, FVPGetPlayerItemObservations(), item);
+    [self registerListenersForPlayerItem:item];
     FVPRegisterKeyValueObservers(self, FVPGetPlayerObservations(), _player);
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(itemDidPlayToEndTime:)
-                                                 name:AVPlayerItemDidPlayToEndTimeNotification
-                                               object:item];
-    // The access log carries the playing variant's bitrate, often only after presentationSize was
-    // first reported; report again when it gets an entry.
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(itemDidAddAccessLogEntry:)
-                                                 name:AVPlayerItemNewAccessLogEntryNotification
-                                               object:item];
     _listenersRegistered = YES;
   }
+}
+
+- (void)registerListenersForPlayerItem:(AVPlayerItem *)item {
+  FVPRegisterKeyValueObservers(self, FVPGetPlayerItemObservations(), item);
+  [[NSNotificationCenter defaultCenter] addObserver:self
+                                           selector:@selector(itemDidPlayToEndTime:)
+                                               name:AVPlayerItemDidPlayToEndTimeNotification
+                                             object:item];
+  // The access log carries the playing variant's bitrate, often only after presentationSize was
+  // first reported; report again when it gets an entry.
+  [[NSNotificationCenter defaultCenter] addObserver:self
+                                           selector:@selector(itemDidAddAccessLogEntry:)
+                                               name:AVPlayerItemNewAccessLogEntryNotification
+                                             object:item];
+  [[NSNotificationCenter defaultCenter] addObserver:self
+                                           selector:@selector(itemDidStall:)
+                                               name:AVPlayerItemPlaybackStalledNotification
+                                             object:item];
+}
+
+/// An AirPlay receiver loads the video itself and can't reach the cache server on 127.0.0.1, so a
+/// cached video goes on from its internet address, at the same place.
+/// shortcut: without the video's HTTP headers, keep them here once an app sets any.
+- (void)continueFromInternetDuringExternalPlayback {
+  AVPlayerItem *cachedItem = _player.currentItem;
+  if (_disposed || !_player.externalPlaybackActive ||
+      ![cachedItem.asset isKindOfClass:[AVURLAsset class]]) {
+    return;
+  }
+  NSURL *cachedURL = ((AVURLAsset *)cachedItem.asset).URL;
+  NSURL *internetURL = [FVPVideoPlayerCacheManager internetURLForResolvedURL:cachedURL];
+  if ([internetURL isEqual:cachedURL]) {
+    return;
+  }
+
+  [[NSNotificationCenter defaultCenter] removeObserver:self];
+  FVPRemoveKeyValueObservers(self, FVPGetPlayerItemObservations(), cachedItem);
+  AVPlayerItem *item = [AVPlayerItem playerItemWithURL:internetURL];
+  item.videoComposition = cachedItem.videoComposition;
+  // An output belongs to one item. The picture comes back to this device when AirPlay ends.
+  AVPlayerItemVideoOutput *videoOutput = _pixelBufferSource.videoOutput;
+  [cachedItem removeOutput:videoOutput];
+  [item addOutput:videoOutput];
+  [item seekToTime:_player.currentTime
+        toleranceBefore:kCMTimeZero
+         toleranceAfter:kCMTimeZero
+      completionHandler:nil];
+  [_player replaceCurrentItemWithPlayerItem:item];
+  [self registerListenersForPlayerItem:item];
+  [self applyForwardBufferForCurrentRole];
 }
 
 - (void)itemDidAddAccessLogEntry:(NSNotification *)notification {
@@ -269,6 +317,23 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
       return;
     }
     [strongSelf reportPresentationSizeForPlayerItem:item];
+  });
+}
+
+/// A stalled video goes on once its forward buffer is full again: with the 10 s of a playing video
+/// that was a pause of 6-12 s on a slow connection. It asks for little until it goes on.
+- (void)itemDidStall:(NSNotification *)notification {
+  // Posted on an arbitrary queue.
+  __weak typeof(self) weakSelf = self;
+  AVPlayerItem *item = notification.object;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    typeof(self) strongSelf = weakSelf;
+    if (strongSelf == nil || strongSelf->_disposed || strongSelf.player.currentItem != item ||
+        item.isPlaybackLikelyToKeepUp) {
+      return;
+    }
+    strongSelf->_isStalled = YES;
+    [strongSelf applyForwardBufferForCurrentRole];
   });
 }
 
@@ -360,6 +425,11 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
   } else if (context == playbackLikelyToKeepUpContext) {
     [self updatePlayingState];
     if ([[_player currentItem] isPlaybackLikelyToKeepUp]) {
+      if (_isStalled) {
+        _isStalled = NO;
+        [self rampForwardBufferAfterStart];
+        [self applyForwardBufferForCurrentRole];
+      }
       [self.eventListener videoPlayerDidEndBuffering];
     } else {
       [self.eventListener videoPlayerDidStartBuffering];
@@ -371,6 +441,12 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
     [self.eventListener videoPlayerDidSetPlaying:(player.rate > 0)];
   } else if (context == presentationSizeContext) {
     [self reportPresentationSizeForPlayerItem:(AVPlayerItem *)object];
+  } else if (context == externalPlaybackActiveContext) {
+    // Not from within the player's own notification, as this replaces its item.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [weakSelf continueFromInternetDuringExternalPlayback];
+    });
   }
 }
 
@@ -497,6 +573,7 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
   NSAssert(!_isInitialized, @"reportInitializedIfReadyToPlay should only be called once.");
 
   _isInitialized = YES;
+  [self applyForwardBufferForCurrentRole];
   [self.eventListener videoPlayerDidInitializeWithDuration:self.duration
                                                       size:currentItem.presentationSize];
 }
@@ -504,6 +581,9 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
 #pragma mark - FVPVideoPlayerInstanceApi
 
 - (void)playWithError:(FlutterError *_Nullable *_Nonnull)error {
+  if (!_isPlaying) {
+    [self rampForwardBufferAfterStart];
+  }
   _isPlaying = YES;
   [self applyForwardBufferForCurrentRole];
   [self updatePlayingState];
@@ -525,20 +605,62 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
   [self applyForwardBufferForCurrentRole];
 }
 
+/// Seconds the playing video of a feed buffers ahead. Left to AVFoundation (0), it loads the whole
+/// video on Wi-Fi, which a swipe then throws away.
+static const NSTimeInterval FVPPlayingForwardBufferDuration = 10;
+
+/// Until a video has played FVPStartRampDelay seconds it buffers only one 4 s segment ahead: most
+/// videos swiped past go within seconds, and the next ones need the connection meanwhile.
+static const NSTimeInterval FVPStartForwardBufferDuration = 4;
+static const NSTimeInterval FVPStartRampDelay = 2;
+
+/// A video counts as ready once this much is buffered, so until then it asks for the least that
+/// AVFoundation accepts (below 1 it uses its own default). Asking for 3 s or more held a video back
+/// until almost all of its first segment had arrived, about a second on a slow connection.
+static const NSTimeInterval FVPLoadingForwardBufferDuration = 1;
+
+/// A stalled video goes on with this much. One second stopped it almost twice as often on a
+/// connection too slow for it, for the same time in all.
+static const NSTimeInterval FVPStalledForwardBufferDuration = 2;
+
 /// A feed keeps several players alive around the current video. Without a limit every paused,
 /// preloaded player keeps downloading as much as AVFoundation decides, competing with the video
-/// on screen for bandwidth. While paused, buffer only the preload duration; while playing, let
-/// AVFoundation choose (0), as it always did.
+/// on screen for bandwidth. While paused, buffer only the preload duration.
 - (void)applyForwardBufferForCurrentRole {
   if (!_hasBufferConfiguration) {
     return;
   }
-  NSTimeInterval duration = _isPlaying ? 0 : _preloadForwardBufferDuration;
+  NSTimeInterval playingDuration =
+      _hasPlayedPastStart ? FVPPlayingForwardBufferDuration : FVPStartForwardBufferDuration;
+  NSTimeInterval duration = _isPlaying ? playingDuration : _preloadForwardBufferDuration;
+  if (_isStalled) {
+    duration = FVPStalledForwardBufferDuration;
+  } else if (!_isInitialized) {
+    duration = FVPLoadingForwardBufferDuration;
+  }
   AVPlayerItem *item = _player.currentItem;
   if (item != nil && item.preferredForwardBufferDuration != duration) {
     item.preferredForwardBufferDuration = duration;
     os_log_debug(FVPVideoPipelineLog(), "fwdbuf sec=%.1f playing=%d", duration, _isPlaying);
   }
+}
+
+/// Starts a video on FVPStartForwardBufferDuration and raises it once the video has played
+/// FVPStartRampDelay seconds without a pause.
+- (void)rampForwardBufferAfterStart {
+  _hasPlayedPastStart = NO;
+  NSUInteger generation = ++_startGeneration;
+  __weak typeof(self) weakSelf = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(FVPStartRampDelay * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   typeof(self) strongSelf = weakSelf;
+                   if (strongSelf == nil || !strongSelf->_isPlaying ||
+                       generation != strongSelf->_startGeneration) {
+                     return;
+                   }
+                   strongSelf->_hasPlayedPastStart = YES;
+                   [strongSelf applyForwardBufferForCurrentRole];
+                 });
 }
 
 - (nullable NSNumber *)position:(FlutterError *_Nullable *_Nonnull)error {
