@@ -11,7 +11,8 @@ import androidx.annotation.Nullable;
  * Holds the Flutter engine's application context so code that doesn't otherwise have a
  * {@link Context} on hand (e.g. {@link ExoPlayerEventListener}, which is constructed without
  * one) can reach it. Safe to hold statically since it is always an application context, set by
- * {@link VideoPlayerPlugin#onAttachedToEngine}.
+ * {@link VideoPlayerPlugin#onAttachedToEngine}. Kept once an engine is gone: one that ran a task
+ * in the background (a home screen widget's) goes while the app's own still plays.
  */
 final class ApplicationContextHolder {
   @Nullable private static Context applicationContext;

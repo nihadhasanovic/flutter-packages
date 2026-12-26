@@ -268,4 +268,26 @@ public class VideoPlayerPluginTest {
     verify(context, timeout(2000).atLeastOnce()).getFilesDir();
     verify(context, after(300).times(1)).getFilesDir();
   }
+
+  private FlutterPlugin.FlutterPluginBinding engineBinding(Context context) {
+    FlutterPlugin.FlutterPluginBinding engine = mock(FlutterPlugin.FlutterPluginBinding.class);
+    when(engine.getApplicationContext()).thenReturn(context);
+    when(engine.getTextureRegistry()).thenReturn(mockTextureRegistry);
+    when(engine.getBinaryMessenger())
+        .thenReturn(mock(io.flutter.plugin.common.BinaryMessenger.class));
+    when(engine.getPlatformViewRegistry()).thenReturn(mockPlatformViewRegistry);
+    return engine;
+  }
+
+  @Test
+  public void aBackgroundEngineThatEnds_leavesTheContextToTheAppsOwn() {
+    // A home screen widget's task runs in an engine of its own, in the app's process.
+    FlutterPlugin.FlutterPluginBinding task = engineBinding(RuntimeEnvironment.getApplication());
+    VideoPlayerPlugin taskPlugin = new VideoPlayerPlugin();
+    taskPlugin.onAttachedToEngine(task);
+
+    taskPlugin.onDetachedFromEngine(task);
+
+    assertNotNull(ApplicationContextHolder.get());
+  }
 }

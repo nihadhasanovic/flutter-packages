@@ -170,7 +170,6 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
       feedPlayerPool = null;
     }
     flutterState = null;
-    ApplicationContextHolder.set(null);
     onDestroy();
   }
 
