@@ -209,6 +209,32 @@ public class FeedPlayerPoolTest {
     order.verify(players.get(1)).setVolume(0f);
   }
 
+  // A video ahead stops loading at its first frame, with less buffered than it needs to play.
+  @Test
+  public void aVideoIsReadyOnceItsFirstFrameShows() {
+    BinaryMessenger messenger = mock(BinaryMessenger.class);
+    players.clear();
+    FeedPlayerPool feed = newPool(messenger);
+    feed.onMethodCall(new MethodCall("create", create()), mock(MethodChannel.Result.class));
+    Map<String, Object> load = load(1);
+    load.put("generation", 7);
+    feed.onMethodCall(new MethodCall("prepare", load), mock(MethodChannel.Result.class));
+    ExoPlayer player = players.get(1);
+    when(player.getPlaybackState()).thenReturn(Player.STATE_BUFFERING);
+    when(player.getDuration()).thenReturn(9_000L);
+
+    moves(1);
+    // Its size comes after the frame here: shown without it, it would have the wrong shape.
+    assertEquals(List.of("firstFrame 7"), events(messenger));
+    when(player.getVideoSize()).thenReturn(new VideoSize(720, 1280));
+    listener(player).onVideoSizeChanged(player.getVideoSize());
+    assertEquals(List.of("firstFrame 7", "ready 7"), events(messenger));
+
+    listener(player).onPlaybackStateChanged(Player.STATE_READY);
+    assertEquals(List.of("firstFrame 7", "ready 7"), events(messenger));
+    feed.dispose();
+  }
+
   // --- The video the app saved for its first screen, loaded before Dart asks for it. ---
 
   private static final String LAUNCH_URL = "https://example.com/launch.m3u8";

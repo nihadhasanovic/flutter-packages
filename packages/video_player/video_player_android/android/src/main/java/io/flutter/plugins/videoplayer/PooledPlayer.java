@@ -416,22 +416,7 @@ final class PooledPlayer
 
   @Override
   public void onPlaybackStateChanged(int playbackState) {
-    if (playbackState == Player.STATE_READY && !isReady) {
-      isReady = true;
-      // As the plugin's texture players report it (TextureExoPlayerEventListener.sendInitialized).
-      Map<String, Object> event = event("ready");
-      event.put("durationMs", player.getDuration());
-      VideoSize size = player.getVideoSize();
-      event.put("width", size.width);
-      event.put("height", size.height);
-      Format format = player.getVideoFormat();
-      int rotation = 0;
-      if (size.width != 0 && size.height != 0 && !surfaceProducer.handlesCropAndRotation() && format != null) {
-        rotation = format.rotationDegrees % 90 == 0 ? format.rotationDegrees : 0;
-      }
-      event.put("rotation", rotation);
-      events.onEvent(event);
-    }
+    if (playbackState == Player.STATE_READY) reportReady();
     if (playbackState == Player.STATE_ENDED) {
       // Not looping, the video played to its end: the texture players' "completed".
       if (Vpm.isEnabled()) Vpm.log("completed id=" + fileName + " pool=" + id);
@@ -450,6 +435,44 @@ final class PooledPlayer
       event.put("value", false);
       events.onEvent(event);
     }
+  }
+
+  /** The app may show the video and play it. */
+  private void reportReady() {
+    if (isReady) return;
+    isReady = true;
+    // As the plugin's texture players report it (TextureExoPlayerEventListener.sendInitialized).
+    Map<String, Object> event = event("ready");
+    event.put("durationMs", player.getDuration());
+    VideoSize size = player.getVideoSize();
+    event.put("width", size.width);
+    event.put("height", size.height);
+    Format format = player.getVideoFormat();
+    int rotation = 0;
+    if (size.width != 0 && size.height != 0 && !surfaceProducer.handlesCropAndRotation() && format != null) {
+      rotation = format.rotationDegrees % 90 == 0 ? format.rotationDegrees : 0;
+    }
+    event.put("rotation", rotation);
+    events.onEvent(event);
+  }
+
+  /**
+   * A video whose first frame shows is ready too, before enough of it is buffered to play: a video
+   * ahead stops loading at that frame ({@link #hold}), and landed on it showed its cover until the
+   * rest had come. Played, it moves by itself once it can.
+   */
+  private void reportReadyAtFirstFrame() {
+    if (hasFirstFrame
+        && player.getDuration() != C.TIME_UNSET
+        && !player.getVideoSize().equals(VideoSize.UNKNOWN)) {
+      reportReady();
+    }
+  }
+
+  // The size of a video's first frame can come just after the frame.
+  @Override
+  public void onVideoSizeChanged(@NonNull VideoSize videoSize) {
+    reportReadyAtFirstFrame();
   }
 
   @Override
@@ -536,6 +559,7 @@ final class PooledPlayer
           "firstFrame id=" + fileName + " sinceCreateMs=" + (SystemClock.elapsedRealtime() - preparedAtMs)
               + " pool=" + id);
     }
+    reportReadyAtFirstFrame();
     events.onEvent(event("firstFrame"));
   }
 
