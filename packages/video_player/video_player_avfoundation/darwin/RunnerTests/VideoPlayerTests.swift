@@ -725,6 +725,29 @@ private let hlsAudioTestURI =
     task.unblock.signal()
   }
 
+  // The server's start waits for its listener without a time limit, so it must not run on the
+  // caller (the main thread).
+  @Test func cacheServerStartsOffTheCallingThread() throws {
+    let url = try #require(URL(string: hlsTestURI))
+    let startQueue = VideoPlayerCacheManager.cacheServerStartQueue
+    startQueue.suspend()
+    let cacheManager = VideoPlayerCacheManager()
+    cacheManager.setEnableCache(
+      true, cacheDirectory: NSTemporaryDirectory(), maxCacheBytes: 1 << 20, maxFileBytes: 1 << 20)
+
+    // Until it listens, players and preloads skip the cache.
+    #expect(cacheManager.resolvedURL(for: url) == url)
+    var preloadCompleted = false
+    cacheManager.preloadURL(hlsTestURI, segmentCount: 1, httpHeaders: [:]) { _ in
+      preloadCompleted = true
+    }
+    #expect(preloadCompleted)
+
+    startQueue.resume()
+    startQueue.sync {}
+    #expect(cacheManager.resolvedURL(for: url) != url)
+  }
+
   // MARK: - Audio Track Tests
 
   // Tests getAudioTracks with a regular MP4 video file using real AVFoundation.

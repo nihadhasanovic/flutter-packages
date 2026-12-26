@@ -46,6 +46,10 @@ NS_SWIFT_NAME(VideoPlayerCacheManager)
 /// `url` unchanged.
 - (NSURL *)resolvedURLForURL:(NSURL *)url NS_SWIFT_NAME(resolvedURL(for:));
 
+/// The serial queue the local cache server is set up and started on, never the main thread. Exposed
+/// for tests.
+@property(class, nonatomic, readonly) dispatch_queue_t cacheServerStartQueue;
+
 /// Warms the shared disk cache for `uri` without creating an AVPlayerItem or allocating a
 /// decoder. `completion` is invoked with a non-nil error only on failure.
 - (void)preloadURL:(NSString *)uri

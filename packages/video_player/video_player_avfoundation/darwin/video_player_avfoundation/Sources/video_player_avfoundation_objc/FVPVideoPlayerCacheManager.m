@@ -12,6 +12,7 @@
 @import Network;
 @import QuartzCore;
 #import <os/lock.h>
+#import <stdatomic.h>
 
 #import <SJMediaCacheServer/MCSAssetManager.h>
 #import <SJMediaCacheServer/SJMediaCacheServer.h>
@@ -90,6 +91,10 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
   /// Guarded by _networkLock.
   FVPNetworkKind _networkKind;
   nw_path_monitor_t _pathMonitor;
+  /// Whether SJMediaCacheServer's local server listens. Set on cacheServerStartQueue.
+  atomic_bool _cacheServerRunning;
+  /// Whether a start is queued or running, so that one that hangs is not queued again.
+  atomic_bool _cacheServerStarting;
 }
 
 - (instancetype)init {
@@ -108,16 +113,53 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
     _videoPlayerOptions = [[FVPVideoPlayerOptions alloc] init];
     _prefetchTasksByURL = [NSMutableDictionary dictionary];
 
-    SJMediaCacheServer *server = SJMediaCacheServer.shared;
-    server.maxConcurrentPrefetchCount = FVPMaxConcurrentPrefetchCount;
-    server.cacheMaxDiskAge = FVPCacheMaxDiskAge;
-    server.cacheReservedFreeDiskSpace = FVPCacheReservedFreeDiskSpace;
-
     [self startNetworkMonitoring];
-    [self installVariantSelection];
-    [self purgeCacheFromOlderVariantPolicyIfNeeded];
+    // The first use of SJMediaCacheServer opens its database and counts its rows, which ran on the
+    // main thread at plugin registration, during launch.
+    dispatch_async(FVPVideoPlayerCacheManager.cacheServerStartQueue, ^{
+      SJMediaCacheServer *server = SJMediaCacheServer.shared;
+      server.maxConcurrentPrefetchCount = FVPMaxConcurrentPrefetchCount;
+      server.cacheMaxDiskAge = FVPCacheMaxDiskAge;
+      server.cacheReservedFreeDiskSpace = FVPCacheReservedFreeDiskSpace;
+      [self installVariantSelection];
+      [self purgeCacheFromOlderVariantPolicyIfNeeded];
+    });
+    [self startCacheServerIfNeeded];
   }
   return self;
+}
+
++ (dispatch_queue_t)cacheServerStartQueue {
+  static dispatch_queue_t queue;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    queue = dispatch_queue_create("video_player.cache_server_start",
+                                  dispatch_queue_attr_make_with_qos_class(
+                                      DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+  });
+  return queue;
+}
+
+/// Starts SJMediaCacheServer's local server on cacheServerStartQueue. Its start waits for the
+/// listener without a time limit, which blocked the main thread at the first player or preload.
+/// Until it listens, players and preloads skip the cache; the next one tries a failed start again.
+- (void)startCacheServerIfNeeded {
+  if (atomic_load(&_cacheServerRunning) || atomic_exchange(&_cacheServerStarting, true)) {
+    return;
+  }
+  __weak typeof(self) weakSelf = self;
+  dispatch_async(FVPVideoPlayerCacheManager.cacheServerStartQueue, ^{
+    // SJMediaCacheServer has no start call: asking for a proxy URL starts the server, and the URL
+    // comes back unchanged when that failed.
+    NSURL *probe = [NSURL URLWithString:@"https://localhost/start.m3u8"];
+    BOOL running = ![[SJMediaCacheServer.shared proxyURLFromURL:probe] isEqual:probe];
+    typeof(self) strongSelf = weakSelf;
+    if (strongSelf == nil) {
+      return;
+    }
+    atomic_store(&strongSelf->_cacheServerRunning, running);
+    atomic_store(&strongSelf->_cacheServerStarting, false);
+  });
 }
 
 - (void)dealloc {
@@ -320,13 +362,18 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
   self.videoPlayerOptions.cacheDirectory = cacheDirectory;
   self.videoPlayerOptions.maxCacheBytes = maxCacheBytes;
   self.videoPlayerOptions.maxFileBytes = maxFileBytes;
-  SJMediaCacheServer.shared.cacheMaxDiskSize = maxCacheBytes;
+  dispatch_async(FVPVideoPlayerCacheManager.cacheServerStartQueue, ^{
+    SJMediaCacheServer.shared.cacheMaxDiskSize = maxCacheBytes;
+  });
 }
 
 - (NSURL *)resolvedURLForURL:(NSURL *)url {
   NSURL *resolvedURL = url;
   BOOL cacheable = self.videoPlayerOptions.enableCache && FVPURLIsCacheableRemoteResource(url);
-  if (cacheable) {
+  if (cacheable && !atomic_load(&_cacheServerRunning)) {
+    // proxyURLFromURL: would start the server on this (main) thread.
+    [self startCacheServerIfNeeded];
+  } else if (cacheable) {
     NSURL *proxyURL = [SJMediaCacheServer.shared proxyURLFromURL:url];
     if (proxyURL) {
       resolvedURL = proxyURL;
@@ -350,6 +397,12 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
          completion:(void (^)(NSError *_Nullable))completion {
   NSURL *assetURL = [NSURL URLWithString:uri];
   if (!self.videoPlayerOptions.enableCache || !FVPURLIsCacheableRemoteResource(assetURL)) {
+    completion(nil);
+    return;
+  }
+  if (!atomic_load(&_cacheServerRunning)) {
+    // A prefetch would start the server on this (main) thread.
+    [self startCacheServerIfNeeded];
     completion(nil);
     return;
   }
