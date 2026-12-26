@@ -4,11 +4,16 @@
 
 package io.flutter.plugins.videoplayer;
 
+import static java.lang.Math.max;
+import static java.lang.Math.min;
+
 import android.content.Context;
 import android.os.Handler;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
+import androidx.annotation.VisibleForTesting;
+import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.util.Clock;
 import androidx.media3.common.util.UnstableApi;
@@ -32,15 +37,26 @@ import java.nio.ByteBuffer;
  * <p>Timed by its sound, a start waits for the audio output to begin: 40 to 60 ms more on the
  * Xiaomi 13 Lite, for sound nobody hears. While muted, the decoded sound is dropped as its time
  * comes instead of being written to an audio output, and an output that already holds sound starts
- * after the video's first frame. A video unmuted while it plays keeps the system clock until it
- * stops, its sound late by the output's latency until then. Muted means a volume of zero, which the
- * player sends here.
+ * after the video's first frame. Muted means a volume of zero, which the player sends here.
+ *
+ * <p>A video unmuted while it plays goes on by the system clock until its sound is heard, and by
+ * its sound from then on. Media3 would hold the picture until the sound was decoded and written: 40
+ * to 220 ms each time a muted Home video was opened (Xiaomi 13 Lite, median 131 ms).
  *
  * <p>Sound nobody hears is not decoded at all: watching muted, the AAC decoder and its callbacks
  * took 40% of the app's CPU (379 to 225 ms/s on the Xiaomi).
  */
 @OptIn(markerClass = UnstableApi.class)
 final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
+  private static final long MAX_JOIN_LEAD_US = 500_000;
+
+  /**
+   * How far ahead of the picture the sound of a video unmuted while it plays starts: the time a
+   * sound takes from its write to being heard. It differs by phone and by headphones, so each join
+   * corrects it for the next one, in any player.
+   */
+  @VisibleForTesting static volatile long joinLeadUs = 60_000;
+
   private final AudioSink audioSink;
   private final StandaloneMediaClock systemClock = new StandaloneMediaClock(Clock.DEFAULT);
   private final FormatHolder skipFormatHolder = new FormatHolder();
@@ -50,6 +66,15 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
 
   /** Started muted, the audio output has yet to start. */
   private boolean isOutputStartPending;
+
+  /** Unmuted while it plays, its sound not heard yet. */
+  private boolean isJoiningSound;
+
+  /** The time of the first sound written since the unmute, or {@link C#TIME_UNSET}. */
+  private long joinedSoundStartUs = C.TIME_UNSET;
+
+  /** Where the sound took over the time from the system clock: the time never goes back. */
+  private long soundTookOverAtUs = C.TIME_UNSET;
 
   SilentStartAudioRenderer(
       @NonNull Context context,
@@ -74,7 +99,12 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
   public void handleMessage(int messageType, @Nullable Object message)
       throws ExoPlaybackException {
     if (messageType == Renderer.MSG_SET_VOLUME) {
+      boolean droppedSound = dropsSound();
       isSilent = message instanceof Float && (Float) message == 0f;
+      if (droppedSound && !dropsSound() && keepsSystemTime && getState() == STATE_STARTED) {
+        isJoiningSound = true;
+        joinedSoundStartUs = C.TIME_UNSET;
+      }
     }
     super.handleMessage(messageType, message);
   }
@@ -85,6 +115,7 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
       throws ExoPlaybackException {
     super.onPositionReset(positionUs, joining, sampleStreamIsResetToKeyFrame);
     systemClock.resetPosition(positionUs);
+    soundTookOverAtUs = C.TIME_UNSET;
   }
 
   @Override
@@ -136,13 +167,25 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
   @Override
   protected void onStopped() {
     isOutputStartPending = false;
+    isJoiningSound = false;
     systemClock.stop();
     super.onStopped();
   }
 
   @Override
   public long getPositionUs() {
-    return keepsSystemTime ? systemClock.getPositionUs() : super.getPositionUs();
+    if (!keepsSystemTime) return max(soundTookOverAtUs, super.getPositionUs());
+    long positionUs = systemClock.getPositionUs();
+    if (!isJoiningSound || joinedSoundStartUs == C.TIME_UNSET) return positionUs;
+    long heardUs = super.getPositionUs();
+    if (heardUs <= joinedSoundStartUs) return positionUs;
+    long aheadUs = heardUs - positionUs;
+    joinLeadUs = max(0, min(MAX_JOIN_LEAD_US, joinLeadUs - aheadUs));
+    if (Vpm.isEnabled()) Vpm.log("sound joined aheadMs=" + aheadUs / 1000);
+    isJoiningSound = false;
+    keepsSystemTime = false;
+    soundTookOverAtUs = positionUs;
+    return max(positionUs, heardUs);
   }
 
   /**
@@ -159,7 +202,7 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
   // without an audio track.
   @Override
   public boolean isReady() {
-    return dropsSound() || super.isReady();
+    return dropsSound() || isJoiningSound || super.isReady();
   }
 
   // Media3's renderer ends with the last sound its decoder returns. Unheard, there is none: it ends
@@ -195,6 +238,13 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
       boolean isLastBuffer,
       @NonNull Format format)
       throws ExoPlaybackException {
+    if (isJoiningSound && joinedSoundStartUs == C.TIME_UNSET && !isDecodeOnlyBuffer) {
+      if (bufferPresentationTimeUs < systemClock.getPositionUs() + joinLeadUs) {
+        // Its time is over before it could be heard.
+        return dropBuffer(codec, bufferIndex, sampleCount);
+      }
+      joinedSoundStartUs = bufferPresentationTimeUs;
+    }
     if (!dropsSound()) {
       return super.processOutputBuffer(
           positionUs,
@@ -210,6 +260,10 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
           format);
     }
     if (bufferPresentationTimeUs > positionUs && !isDecodeOnlyBuffer) return false;
+    return dropBuffer(codec, bufferIndex, sampleCount);
+  }
+
+  private boolean dropBuffer(@Nullable MediaCodecAdapter codec, int bufferIndex, int sampleCount) {
     if (codec != null) codec.releaseOutputBuffer(bufferIndex, false);
     decoderCounters.skippedOutputBufferCount += sampleCount;
     // The sound written next, once unmuted, starts the output's timeline afresh.

@@ -6,12 +6,21 @@ package io.flutter.plugins.videoplayer;
 
 import static androidx.media3.test.utils.FakeSampleStream.FakeSampleStreamItem.END_OF_STREAM_ITEM;
 import static androidx.media3.test.utils.FakeSampleStream.FakeSampleStreamItem.oneByteSample;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import android.content.Context;
+import android.os.SystemClock;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.MimeTypes;
@@ -31,6 +40,8 @@ import androidx.media3.exoplayer.upstream.DefaultAllocator;
 import androidx.media3.test.utils.FakeSampleStream;
 import androidx.test.core.app.ApplicationProvider;
 import com.google.common.collect.ImmutableList;
+import java.nio.ByteBuffer;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -45,10 +56,108 @@ public class SilentStartAudioRendererTest {
           .setSampleRate(44100)
           .build();
 
+  private final AudioSink audioSink = mock(AudioSink.class);
+
+  @Before
+  public void setUp() {
+    SilentStartAudioRenderer.joinLeadUs = 60_000;
+  }
+
   @Test
   public void aMutedVideosSoundEndsWithItsStream() throws Exception {
+    SilentStartAudioRenderer renderer = startMuted();
+
+    renderer.render(/* positionUs= */ 0, /* elapsedRealtimeUs= */ 0);
+    assertFalse(renderer.isEnded());
+
+    renderer.render(/* positionUs= */ 2_000_000, /* elapsedRealtimeUs= */ 2_000_000);
+    assertTrue(renderer.isEnded());
+  }
+
+  @Test
+  public void aVideoUnmutedWhileItPlaysGoesOnUntilItsSoundIsHeard() throws Exception {
+    SilentStartAudioRenderer renderer = startMuted();
+    renderer.render(/* positionUs= */ 0, /* elapsedRealtimeUs= */ 0);
+    SystemClock.sleep(100);
+
+    renderer.handleMessage(Renderer.MSG_SET_VOLUME, 1f);
+
+    // Not a sound decoded or written yet: the picture does not wait for it.
+    assertTrue(renderer.isReady());
+    SystemClock.sleep(20);
+    assertEquals(120_000, renderer.getPositionUs());
+
+    // Sound whose time is over before it could be heard is left out.
+    assertTrue(write(renderer, /* timeUs= */ 170_000));
+    verify(audioSink, never()).handleBuffer(any(), anyLong(), anyInt());
+    write(renderer, /* timeUs= */ 190_000);
+    verify(audioSink).handleBuffer(any(), eq(190_000L), anyInt());
+    when(audioSink.hasPendingData()).thenReturn(true);
+    write(renderer, /* timeUs= */ 170_001);
+    verify(audioSink).handleBuffer(any(), eq(170_001L), anyInt());
+
+    // Written, not heard: the system clock still keeps the time.
+    when(audioSink.getCurrentPositionUs(anyBoolean())).thenReturn(190_000L);
+    SystemClock.sleep(80);
+    assertEquals(200_000, renderer.getPositionUs());
+
+    // Heard a little late: the time waits for the sound, and never goes back.
+    when(audioSink.getCurrentPositionUs(anyBoolean())).thenReturn(191_000L);
+    assertEquals(200_000, renderer.getPositionUs());
+    SystemClock.sleep(50);
+    assertEquals(200_000, renderer.getPositionUs());
+    when(audioSink.getCurrentPositionUs(anyBoolean())).thenReturn(241_000L);
+    assertEquals(241_000, renderer.getPositionUs());
+    // The next video's sound starts that much earlier.
+    assertEquals(69_000, SilentStartAudioRenderer.joinLeadUs);
+    // The sound keeps the time now, so the picture waits for it as Media3's does.
+    when(audioSink.hasPendingData()).thenReturn(false);
+    assertFalse(renderer.isReady());
+  }
+
+  @Test
+  public void aVideoMutedAgainBeforeItsSoundIsHeardKeepsTheSystemClock() throws Exception {
+    SilentStartAudioRenderer renderer = startMuted();
+    renderer.render(/* positionUs= */ 0, /* elapsedRealtimeUs= */ 0);
+    renderer.handleMessage(Renderer.MSG_SET_VOLUME, 1f);
+    renderer.handleMessage(Renderer.MSG_SET_VOLUME, 0f);
+
+    SystemClock.sleep(100);
+    when(audioSink.getCurrentPositionUs(anyBoolean())).thenReturn(5_000_000L);
+
+    assertEquals(100_000, renderer.getPositionUs());
+    assertTrue(renderer.isReady());
+  }
+
+  @Test
+  public void aVideoStoppedBeforeItsSoundIsHeardWaitsForItAtTheNextStart() throws Exception {
+    SilentStartAudioRenderer renderer = startMuted();
+    renderer.render(/* positionUs= */ 0, /* elapsedRealtimeUs= */ 0);
+    renderer.handleMessage(Renderer.MSG_SET_VOLUME, 1f);
+
+    renderer.stop();
+    assertFalse(renderer.isReady());
+    renderer.start();
+    assertFalse(renderer.isReady());
+  }
+
+  private static boolean write(SilentStartAudioRenderer renderer, long timeUs) throws Exception {
+    return renderer.processOutputBuffer(
+        /* positionUs= */ 0,
+        /* elapsedRealtimeUs= */ 0,
+        /* codec= */ null,
+        ByteBuffer.allocateDirect(4),
+        /* bufferIndex= */ 0,
+        /* bufferFlags= */ 0,
+        /* sampleCount= */ 1,
+        timeUs,
+        /* isDecodeOnlyBuffer= */ false,
+        /* isLastBuffer= */ false,
+        AAC);
+  }
+
+  private SilentStartAudioRenderer startMuted() throws Exception {
     Context context = ApplicationProvider.getApplicationContext();
-    AudioSink audioSink = mock(AudioSink.class);
     when(audioSink.supportsFormat(AAC)).thenReturn(true);
     SilentStartAudioRenderer renderer =
         new SilentStartAudioRenderer(
@@ -87,11 +196,6 @@ public class SilentStartAudioRendererTest {
     renderer.setTimeline(Timeline.EMPTY);
     renderer.setCurrentStreamFinal();
     renderer.start();
-
-    renderer.render(/* positionUs= */ 0, /* elapsedRealtimeUs= */ 0);
-    assertFalse(renderer.isEnded());
-
-    renderer.render(/* positionUs= */ 2_000_000, /* elapsedRealtimeUs= */ 2_000_000);
-    assertTrue(renderer.isEnded());
+    return renderer;
   }
 }
