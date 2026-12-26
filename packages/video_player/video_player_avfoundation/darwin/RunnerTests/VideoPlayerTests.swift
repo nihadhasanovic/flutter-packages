@@ -732,6 +732,38 @@ private let hlsAudioTestURI =
     #expect(textureRegistry.textureFrameAvailableCount == 2)
   }
 
+  @Test func drawsAreAskedForOnlyForNewFrames() throws {
+    let textureRegistry = TestTextureRegistry()
+    let stubDisplayLinkFactory = StubFVPDisplayLinkFactory()
+    let mockVideoOutput = TestPixelBufferSource()
+    let videoPlayerPlugin = try createInitializedPlugin(
+      avFactory: StubFVPAVFactory(pixelBufferSource: mockVideoOutput),
+      displayLinkFactory: stubDisplayLinkFactory,
+      textureRegistry: textureRegistry)
+
+    let identifiers = try videoPlayerPlugin.createTexturePlayer(
+      options: CreationOptions(uri: mp4TestURI, httpHeaders: [:]))
+    let player =
+      videoPlayerPlugin.playersByIdentifier[identifiers.playerId] as! FVPTextureBasedVideoPlayer
+
+    // No frame yet.
+    stubDisplayLinkFactory.fireDisplayLink?()
+    #expect(textureRegistry.textureFrameAvailableCount == 0)
+
+    // Asked for once until it is drawn.
+    var bufferRef: CVPixelBuffer?
+    CVPixelBufferCreate(nil, 1, 1, kCVPixelFormatType_32BGRA, nil, &bufferRef)
+    mockVideoOutput.pixelBuffer = bufferRef
+    stubDisplayLinkFactory.fireDisplayLink?()
+    stubDisplayLinkFactory.fireDisplayLink?()
+    #expect(textureRegistry.textureFrameAvailableCount == 1)
+
+    // The refresh after the draw shows the same frame.
+    player.copyPixelBuffer()
+    stubDisplayLinkFactory.fireDisplayLink?()
+    #expect(textureRegistry.textureFrameAvailableCount == 1)
+  }
+
   @Test func videoOutputIsAddedWhenAVPlayerIsInitialized() async throws {
     let realObjectFactory = FVPDefaultAVFactory()
     let videoPlayerPlugin = try createInitializedPlugin(avFactory: realObjectFactory)

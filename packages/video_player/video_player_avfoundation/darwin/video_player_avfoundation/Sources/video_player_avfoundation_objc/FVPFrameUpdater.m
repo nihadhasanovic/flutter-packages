@@ -14,6 +14,9 @@
 
 - (void)displayLinkFired {
   self.frameDuration = _displayLink.duration;
+  if (self.needsDraw != nil && !self.needsDraw()) {
+    return;
+  }
   [_registry textureFrameAvailable:_textureIdentifier];
 }
 @end
