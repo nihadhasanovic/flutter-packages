@@ -16,6 +16,7 @@
 
 #import <SJMediaCacheServer/MCSAssetManager.h>
 #import <SJMediaCacheServer/MCSCacheManager.h>
+#import <SJMediaCacheServer/MCSURL.h>
 #import <SJMediaCacheServer/SJMediaCacheServer.h>
 
 os_log_t FVPVideoPipelineLog(void) {
@@ -388,6 +389,10 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
                  stored, url.lastPathComponent);
   }
   return resolvedURL;
+}
+
++ (NSURL *)internetURLForResolvedURL:(NSURL *)url {
+  return [MCSURL.shared restoreURLFromProxyURL:url];
 }
 
 // Warms the shared SJMediaCacheServer disk cache for `uri` without creating an AVPlayerItem or

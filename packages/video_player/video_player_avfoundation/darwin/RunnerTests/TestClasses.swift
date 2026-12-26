@@ -73,6 +73,18 @@ final class TestAsset: NSObject, FVPAVAsset {
   }
 }
 
+/// A player whose video an AirPlay receiver plays once `startExternalPlayback` was called.
+final class ExternalPlaybackPlayer: AVPlayer {
+  private var isOnReceiver = false
+  override var isExternalPlaybackActive: Bool { isOnReceiver }
+
+  func startExternalPlayback() {
+    willChangeValue(forKey: "externalPlaybackActive")
+    isOnReceiver = true
+    didChangeValue(forKey: "externalPlaybackActive")
+  }
+}
+
 final class StubPlayerItem: NSObject, FVPAVPlayerItem {
   let asset: FVPAVAsset
   var videoComposition: AVVideoComposition?

@@ -46,6 +46,10 @@ NS_SWIFT_NAME(VideoPlayerCacheManager)
 /// `url` unchanged.
 - (NSURL *)resolvedURLForURL:(NSURL *)url NS_SWIFT_NAME(resolvedURL(for:));
 
+/// Returns the internet URL that `resolvedURLForURL:` turned into `url`, or `url` itself when it is
+/// not one of the local proxy.
++ (NSURL *)internetURLForResolvedURL:(NSURL *)url;
+
 /// The serial queue the local cache server is set up and started on, never the main thread. Exposed
 /// for tests.
 @property(class, nonatomic, readonly) dispatch_queue_t cacheServerStartQueue;

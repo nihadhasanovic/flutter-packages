@@ -16,6 +16,7 @@ static void *statusContext = &statusContext;
 static void *playbackLikelyToKeepUpContext = &playbackLikelyToKeepUpContext;
 static void *rateContext = &rateContext;
 static void *presentationSizeContext = &presentationSizeContext;
+static void *externalPlaybackActiveContext = &externalPlaybackActiveContext;
 
 /// Queue for reading AVPlayerItem.accessLog off the main thread.
 static dispatch_queue_t FVPAccessLogQueue(void) {
@@ -74,6 +75,7 @@ static void FVPRemoveKeyValueObservers(NSObject *observer,
 static NSDictionary<NSString *, NSValue *> *FVPGetPlayerObservations(void) {
   return @{
     @"rate" : [NSValue valueWithPointer:rateContext],
+    @"externalPlaybackActive" : [NSValue valueWithPointer:externalPlaybackActiveContext],
   };
 }
 
@@ -183,15 +185,8 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
   //
   // Verified on an Apple TV: with both set, the receiver plays the stream
   // itself and the local surface is released.
-  //
-  // Not a video from the cache server on 127.0.0.1, which the receiver can't reach: its picture
-  // stays on this device.
-  AVAsset *playedAsset = _player.currentItem.asset;
-  BOOL isServedFromCache =
-      [playedAsset isKindOfClass:[AVURLAsset class]] &&
-      [((AVURLAsset *)playedAsset).URL.host isEqualToString:@"127.0.0.1"];
-  _player.allowsExternalPlayback = !isServedFromCache;
-  _player.usesExternalPlaybackWhileExternalScreenIsActive = !isServedFromCache;
+  _player.allowsExternalPlayback = YES;
+  _player.usesExternalPlaybackWhileExternalScreenIsActive = YES;
 #endif
 
   // Configure output. AVVideoColorPropertiesKey must be declared on the output settings (not on
@@ -256,24 +251,60 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
     // If the item is already ready to play, ensure that the intialized event is sent first.
     [self reportStatusForPlayerItem:item];
     // Set up all necessary observers to report video events.
-    FVPRegisterKeyValueObservers(self, FVPGetPlayerItemObservations(), item);
+    [self registerListenersForPlayerItem:item];
     FVPRegisterKeyValueObservers(self, FVPGetPlayerObservations(), _player);
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(itemDidPlayToEndTime:)
-                                                 name:AVPlayerItemDidPlayToEndTimeNotification
-                                               object:item];
-    // The access log carries the playing variant's bitrate, often only after presentationSize was
-    // first reported; report again when it gets an entry.
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(itemDidAddAccessLogEntry:)
-                                                 name:AVPlayerItemNewAccessLogEntryNotification
-                                               object:item];
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(itemDidStall:)
-                                                 name:AVPlayerItemPlaybackStalledNotification
-                                               object:item];
     _listenersRegistered = YES;
   }
+}
+
+- (void)registerListenersForPlayerItem:(AVPlayerItem *)item {
+  FVPRegisterKeyValueObservers(self, FVPGetPlayerItemObservations(), item);
+  [[NSNotificationCenter defaultCenter] addObserver:self
+                                           selector:@selector(itemDidPlayToEndTime:)
+                                               name:AVPlayerItemDidPlayToEndTimeNotification
+                                             object:item];
+  // The access log carries the playing variant's bitrate, often only after presentationSize was
+  // first reported; report again when it gets an entry.
+  [[NSNotificationCenter defaultCenter] addObserver:self
+                                           selector:@selector(itemDidAddAccessLogEntry:)
+                                               name:AVPlayerItemNewAccessLogEntryNotification
+                                             object:item];
+  [[NSNotificationCenter defaultCenter] addObserver:self
+                                           selector:@selector(itemDidStall:)
+                                               name:AVPlayerItemPlaybackStalledNotification
+                                             object:item];
+}
+
+/// An AirPlay receiver loads the video itself and can't reach the cache server on 127.0.0.1, so a
+/// cached video goes on from its internet address, at the same place.
+/// shortcut: without the video's HTTP headers, keep them here once an app sets any.
+- (void)continueFromInternetDuringExternalPlayback {
+  AVPlayerItem *cachedItem = _player.currentItem;
+  if (_disposed || !_player.externalPlaybackActive ||
+      ![cachedItem.asset isKindOfClass:[AVURLAsset class]]) {
+    return;
+  }
+  NSURL *cachedURL = ((AVURLAsset *)cachedItem.asset).URL;
+  NSURL *internetURL = [FVPVideoPlayerCacheManager internetURLForResolvedURL:cachedURL];
+  if ([internetURL isEqual:cachedURL]) {
+    return;
+  }
+
+  [[NSNotificationCenter defaultCenter] removeObserver:self];
+  FVPRemoveKeyValueObservers(self, FVPGetPlayerItemObservations(), cachedItem);
+  AVPlayerItem *item = [AVPlayerItem playerItemWithURL:internetURL];
+  item.videoComposition = cachedItem.videoComposition;
+  // An output belongs to one item. The picture comes back to this device when AirPlay ends.
+  AVPlayerItemVideoOutput *videoOutput = _pixelBufferSource.videoOutput;
+  [cachedItem removeOutput:videoOutput];
+  [item addOutput:videoOutput];
+  [item seekToTime:_player.currentTime
+        toleranceBefore:kCMTimeZero
+         toleranceAfter:kCMTimeZero
+      completionHandler:nil];
+  [_player replaceCurrentItemWithPlayerItem:item];
+  [self registerListenersForPlayerItem:item];
+  [self applyForwardBufferForCurrentRole];
 }
 
 - (void)itemDidAddAccessLogEntry:(NSNotification *)notification {
@@ -410,6 +441,12 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
     [self.eventListener videoPlayerDidSetPlaying:(player.rate > 0)];
   } else if (context == presentationSizeContext) {
     [self reportPresentationSizeForPlayerItem:(AVPlayerItem *)object];
+  } else if (context == externalPlaybackActiveContext) {
+    // Not from within the player's own notification, as this replaces its item.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [weakSelf continueFromInternetDuringExternalPlayback];
+    });
   }
 }
 

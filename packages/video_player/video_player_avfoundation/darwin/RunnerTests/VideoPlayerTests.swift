@@ -489,15 +489,48 @@ private let hlsAudioTestURI =
       #expect(player.player.usesExternalPlaybackWhileExternalScreenIsActive == true)
     }
 
-    @Test func videoFromTheCacheServerStaysOnTheDevice() throws {
-      let cachedURL = try #require(URL(string: "http://127.0.0.1:12345/video.m3u8"))
+    // An AirPlay receiver loads the video itself, which it can't from the cache server on 127.0.0.1.
+    @Test func cachedVideoGoesOnFromTheInternetOnAnAirPlayReceiver() async throws {
+      let url = try #require(URL(string: hlsTestURI))
+      let cacheManager = VideoPlayerCacheManager()
+      cacheManager.setEnableCache(
+        true, cacheDirectory: NSTemporaryDirectory(), maxCacheBytes: 1 << 20, maxFileBytes: 1 << 20)
+      VideoPlayerCacheManager.cacheServerStartQueue.sync {}
+      let cachedURL = cacheManager.resolvedURL(for: url)
+      #expect(cachedURL.host == "127.0.0.1")
+
+      let avPlayer = ExternalPlaybackPlayer(playerItem: AVPlayerItem(url: cachedURL))
+      let output = TestPixelBufferSource()
       let player = FVPVideoPlayer(
         playerItem: StubPlayerItem(),
-        avFactory: StubFVPAVFactory(player: AVPlayer(playerItem: AVPlayerItem(url: cachedURL))),
+        avFactory: StubFVPAVFactory(player: avPlayer, pixelBufferSource: output),
         viewProvider: StubViewProvider())
+      await withCheckedContinuation { continuation in
+        player.eventListener = StubEventListener(onInitialized: { continuation.resume() })
+      }
+      await withCheckedContinuation { continuation in
+        player.seek(to: 1500) { _ in continuation.resume() }
+      }
+      var error: FlutterError?
+      player.playWithError(&error)
 
-      #expect(player.player.allowsExternalPlayback == false)
-      #expect(player.player.usesExternalPlaybackWhileExternalScreenIsActive == false)
+      avPlayer.startExternalPlayback()
+      await withCheckedContinuation { continuation in
+        DispatchQueue.main.async { continuation.resume() }
+      }
+
+      let item = try #require(avPlayer.currentItem)
+      #expect((item.asset as? AVURLAsset)?.url == url)
+      #expect(item.outputs == [output.videoOutput])
+      // It goes on where it was.
+      for _ in 0..<100 where avPlayer.currentTime().seconds < 1.8 {
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(avPlayer.currentTime().seconds >= 1.5)
+      }
+      #expect(avPlayer.currentTime().seconds >= 1.8)
+      #expect(avPlayer.currentItem === item)
+
+      player.disposeWithError(&error)
     }
   #endif
 
