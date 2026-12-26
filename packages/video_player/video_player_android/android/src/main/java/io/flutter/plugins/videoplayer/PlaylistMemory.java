@@ -96,8 +96,8 @@ final class PlaylistMemory {
   static void prefetch(@NonNull DataSource.Factory network, @NonNull Uri uri) throws IOException {
     DataSource source = network.createDataSource();
     byte[] playlist = fetch(source, uri);
-    put(uri, playlist);
     HlsPlaylist parsed = new HlsPlaylistParser().parse(uri, new ByteArrayInputStream(playlist));
+    put(uri, playlist);
     if (parsed instanceof HlsMultivariantPlaylist) {
       List<Uri> mediaPlaylists = ((HlsMultivariantPlaylist) parsed).mediaPlaylistUrls;
       for (Uri mediaPlaylist : mediaPlaylists) {

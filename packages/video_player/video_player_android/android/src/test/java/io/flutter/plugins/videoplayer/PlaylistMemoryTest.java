@@ -7,6 +7,7 @@ package io.flutter.plugins.videoplayer;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import android.net.Uri;
@@ -115,6 +116,16 @@ public final class PlaylistMemoryTest {
     for (DataSpec spec : network.opened) {
       assertTrue(spec.isFlagSet(DataSpec.FLAG_MIGHT_NOT_USE_FULL_NETWORK_SPEED));
     }
+  }
+
+  @Test
+  public void anAnswerThatIsNoPlaylistIsNotKept() {
+    FakeNetwork network = new FakeNetwork();
+    network.bodies.put(MASTER, bytes("<html>Sign in to the Wi-Fi</html>"));
+
+    assertThrows(IOException.class, () -> PlaylistMemory.prefetch(() -> network, MASTER));
+
+    assertNull(PlaylistMemory.get(MASTER));
   }
 
   @Test
