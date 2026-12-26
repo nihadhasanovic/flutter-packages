@@ -93,6 +93,9 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
   /** Dart's "launch" call, until there is a launch video or Dart creates the players itself. */
   @Nullable private MethodChannel.Result launchResult;
 
+  /** Whether the app left the screen since it started. */
+  private boolean wasLeft;
+
   /** Whether Dart was told of the launch video and hears its events. */
   private boolean isLaunchVideoTold;
 
@@ -309,8 +312,8 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
    * Dart takes the video over when it prepares the same one for the same players.
    */
   void loadAtLaunch(@NonNull String url, @NonNull Map<String, Object> setup) {
-    // Dart was faster.
-    if (!players.isEmpty()) return;
+    // Dart was faster, or nobody is watching: in the background it held a decoder and the network.
+    if (!players.isEmpty() || wasLeft) return;
     try {
       Map<String, Object> load = new HashMap<>(setup);
       load.put("url", url);
@@ -496,7 +499,10 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
   @Override
   public void onTrimMemory(int level) {
     // Off the screen, nothing is about to play.
-    if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) audioOutput.stop();
+    if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+      audioOutput.stop();
+      wasLeft = true;
+    }
     if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
       // Stopped before Dart has it, the launch video loads anew with Dart's call.
       if (launchUrl != null) onPlayerEvent(launchVideoStopped());

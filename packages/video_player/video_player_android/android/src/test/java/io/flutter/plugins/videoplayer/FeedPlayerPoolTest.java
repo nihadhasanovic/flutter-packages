@@ -509,6 +509,18 @@ public class FeedPlayerPoolTest {
   }
 
   @Test
+  public void anAppLeftBeforeItsLaunchVideoCame_loadsNothing() throws InterruptedException {
+    Map<String, Object> setup = savedSetup();
+    FeedPlayerPool launch = newPool(mock(BinaryMessenger.class));
+
+    launch.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN);
+    launch.loadAtLaunch(LAUNCH_URL, setup);
+
+    assertEquals(List.of(), players);
+    launch.dispose();
+  }
+
+  @Test
   public void aSetupItCannotUse_loadsNothingAtLaunch() {
     FeedPlayerPool launch = newPool(mock(BinaryMessenger.class));
     players.clear();
