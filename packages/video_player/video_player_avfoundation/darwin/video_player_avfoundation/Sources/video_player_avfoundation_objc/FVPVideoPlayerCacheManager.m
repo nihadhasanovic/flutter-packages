@@ -63,9 +63,12 @@ static NSString *const FVPVariantPolicyVersionKey = @"FVPVideoPlayerCacheVariant
 /// used for the throughput estimate.
 static int64_t const FVPMinBytesForThroughputSample = 200 * 1024;
 
+/// Request property: the bytes received by all downloads when this one began.
+static NSString *const FVPReceivedBytesAtStartKey = @"FVPReceivedBytesAtStart";
+
 /// Only this share of the estimated throughput is considered available for one video, to leave
 /// room for estimate errors and for prefetches running in parallel.
-static double const FVPBandwidthFraction = 0.8;
+static double const FVPBandwidthFraction = 0.6;
 
 /// Cached assets not read for this long are evicted.
 static NSTimeInterval const FVPCacheMaxDiskAge = 7 * 24 * 60 * 60;
@@ -95,6 +98,8 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
   /// Exponentially weighted moving average of upstream throughput, in bits per second. 0 while
   /// unknown. Guarded by _networkLock.
   double _estimatedBitsPerSecond;
+  /// What all downloads of the cache server received since the app started.
+  atomic_llong _receivedBytes;
   /// Guarded by _networkLock.
   FVPNetworkKind _networkKind;
   nw_path_monitor_t _pathMonitor;
@@ -219,6 +224,26 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
         return selected;
       };
 
+  // Downloads running side by side share the connection: measured alone, each of three shows a third
+  // of it. So a download counts everything that arrived while it ran.
+  SJMediaCacheServer.shared.requestHandler = ^(NSMutableURLRequest *request) {
+    typeof(self) strongSelf = weakSelf;
+    if (strongSelf != nil) {
+      [NSURLProtocol setProperty:@(atomic_load(&strongSelf->_receivedBytes))
+                          forKey:FVPReceivedBytesAtStartKey
+                       inRequest:request];
+    }
+  };
+  // The library's only callback for received data. The data is stored as it is.
+  SJMediaCacheServer.shared.writeDataEncryptor =
+      ^NSData *(NSURLRequest *request, NSUInteger offset, NSData *data) {
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf != nil) {
+          atomic_fetch_add(&strongSelf->_receivedBytes, (long long)data.length);
+        }
+        return data;
+      };
+
   SJMediaCacheServer.shared.metricsHandler =
       ^(NSURLSession *session, NSURLSessionTask *task, NSURLSessionTaskMetrics *metrics) {
         int64_t bytes = task.countOfBytesReceived;
@@ -237,10 +262,16 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
         }
         os_log_debug(FVPVideoPipelineLog(), "upstream file=%{public}@ bytes=%lld ms=%.0f",
                      task.originalRequest.URL.lastPathComponent, bytes, seconds * 1000);
-        if (task.error != nil || bytes < FVPMinBytesForThroughputSample || seconds <= 0.02) {
+        typeof(self) strongSelf = weakSelf;
+        NSNumber *receivedAtStart =
+            [NSURLProtocol propertyForKey:FVPReceivedBytesAtStartKey inRequest:task.originalRequest];
+        if (strongSelf == nil || receivedAtStart == nil || seconds <= 0.02) {
           return;
         }
-        [weakSelf addThroughputSampleBitsPerSecond:(double)bytes * 8.0 / seconds];
+        int64_t arrived = atomic_load(&strongSelf->_receivedBytes) - receivedAtStart.longLongValue;
+        if (arrived >= FVPMinBytesForThroughputSample) {
+          [strongSelf addThroughputSampleBitsPerSecond:(double)arrived * 8.0 / seconds];
+        }
       };
 }
 
@@ -294,6 +325,13 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
   double estimate = _estimatedBitsPerSecond;
   os_unfair_lock_unlock(&_networkLock);
   os_log_debug(FVPVideoPipelineLog(), "bw sample=%.0f est=%.0f", sample, estimate);
+}
+
+- (double)estimatedBitsPerSecond {
+  double estimate = 0;
+  FVPNetworkKind kind = FVPNetworkKindUnknown;
+  [self readEstimate:&estimate kind:&kind];
+  return estimate;
 }
 
 - (void)readEstimate:(double *)estimate kind:(FVPNetworkKind *)kind {

@@ -304,6 +304,30 @@ final class StubEventListener: NSObject, FVPVideoEventListener {
   func videoPlayerWasDisposed() {}
 }
 
+/// A finished download of the cache server.
+final class StubDownload: URLSessionDataTask, @unchecked Sendable {
+  private let request: URLRequest
+  private let byteCount: Int64
+  override var originalRequest: URLRequest? { request }
+  override var countOfBytesReceived: Int64 { byteCount }
+  override var error: Error? { nil }
+
+  init(request: URLRequest, byteCount: Int64) {
+    self.request = request
+    self.byteCount = byteCount
+  }
+}
+
+final class StubDownloadMetrics: URLSessionTaskMetrics, @unchecked Sendable {
+  private let seconds: TimeInterval
+  override var taskInterval: DateInterval { DateInterval(start: .now, duration: seconds) }
+  override var transactionMetrics: [URLSessionTaskTransactionMetrics] { [] }
+
+  init(seconds: TimeInterval) {
+    self.seconds = seconds
+  }
+}
+
 final class StubTexture: NSObject, FlutterTexture {
   func copyPixelBuffer() -> Unmanaged<CVPixelBuffer>? {
     return nil

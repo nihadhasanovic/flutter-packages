@@ -64,9 +64,12 @@ NS_SWIFT_NAME(VideoPlayerCacheManager)
 
 - (void)cancelPreloadForURL:(NSString *)uri NS_SWIFT_NAME(cancelPreload(forURL:));
 
+/// The estimated throughput in bits per second, 0 while unknown. Exposed for tests.
+@property(nonatomic, readonly) double estimatedBitsPerSecond;
+
 /// Index of the HLS variant to proxy and cache, given each variant's peak `BANDWIDTH` and
 /// `AVERAGE-BANDWIDTH` (0 when absent) in playlist order. Picks the highest variant whose
-/// average bandwidth fits 80% of the estimate; the highest variant while nothing is measured
+/// average bandwidth fits 60% of the estimate; the highest variant while nothing is measured
 /// yet; the lowest variant in Low Data Mode or when nothing fits.
 + (NSInteger)indexOfPreferredVariantWithBandwidths:(NSArray<NSNumber *> *)bandwidths
                                  averageBandwidths:(NSArray<NSNumber *> *)averageBandwidths

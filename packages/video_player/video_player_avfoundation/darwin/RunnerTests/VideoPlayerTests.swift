@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import AVFoundation
+import SJMediaCacheServer
 import Testing
 @preconcurrency @testable import video_player_avfoundation
 #if canImport(video_player_avfoundation_objc)
@@ -836,6 +837,38 @@ private let hlsAudioTestURI =
     startQueue.sync {}
     // Not on the Wi-Fi address, which goes away with the Wi-Fi.
     #expect(cacheManager.resolvedURL(for: url).host == "127.0.0.1")
+  }
+
+  // MARK: - Throughput Estimate Tests
+
+  @Test func aVideoUsesUpToSixtyPercentOfTheEstimate() {
+    #expect(
+      VideoPlayerCacheManager.indexOfPreferredVariant(
+        withBandwidths: [3_900_000, 2_100_000, 1_100_000],
+        averageBandwidths: [2_600_000, 1_400_000, 800_000],
+        estimatedBitsPerSecond: 3_500_000, networkKind: .unconstrained) == 1)
+  }
+
+  /// Two downloads of 0.5 MB side by side in 2 s: 4 Mbit/s, though each alone shows 2.
+  private func measureTwoDownloadsSideBySide() async throws {
+    VideoPlayerCacheManager.cacheServerStartQueue.sync {}
+    // The estimate starts anew once the kind of network is known.
+    try await Task.sleep(nanoseconds: 500_000_000)
+    let server = SJMediaCacheServer.shared()
+    let request = NSMutableURLRequest(url: try #require(URL(string: "https://example.com/1.ts")))
+    server.requestHandler?(request)
+    for _ in 0..<2 {
+      _ = server.writeDataEncryptor?(request as URLRequest, 0, Data(count: 500_000))
+    }
+    server.metricsHandler?(
+      URLSession.shared, StubDownload(request: request as URLRequest, byteCount: 500_000),
+      StubDownloadMetrics(seconds: 2))
+  }
+
+  @Test func downloadsSideBySideAreMeasuredTogether() async throws {
+    let cacheManager = VideoPlayerCacheManager()
+    try await measureTwoDownloadsSideBySide()
+    #expect(cacheManager.estimatedBitsPerSecond == 4_000_000)
   }
 
   // MARK: - Audio Track Tests
