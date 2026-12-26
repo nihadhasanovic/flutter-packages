@@ -63,7 +63,7 @@ final class ExactHlsSegmentDownloader implements Downloader {
   private final Uri playlistUri;
   private final int segmentCount;
 
-  private volatile boolean started;
+  private volatile boolean segmentBegun;
   private volatile boolean canceled;
   private volatile boolean handedOff;
   @Nullable private volatile CacheWriter currentWriter;
@@ -87,7 +87,6 @@ final class ExactHlsSegmentDownloader implements Downloader {
     if (canceled) {
       return;
     }
-    started = true;
     final long startMs = SystemClock.elapsedRealtime();
     final boolean vpm = Vpm.isEnabled();
     try {
@@ -187,6 +186,9 @@ final class ExactHlsSegmentDownloader implements Downloader {
       if (canceled) {
         break;
       }
+      if (dataSpec.isFlagSet(DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)) {
+        segmentBegun = true;
+      }
       CacheWriter writer =
           new CacheWriter(dataSource, dataSpec, new byte[BUFFER_SIZE_BYTES], yieldToPlayers);
       currentWriter = writer;
@@ -250,9 +252,12 @@ final class ExactHlsSegmentDownloader implements Downloader {
     onPlaylistsCached = action;
   }
 
-  /** Whether a thread runs this download, or ran it: until then it waits in a queue. */
-  boolean isStarted() {
-    return started;
+  /**
+   * Whether this download asked for a segment: until then it waits in a queue or for the players, or
+   * reads playlists.
+   */
+  boolean hasBegunSegment() {
+    return segmentBegun;
   }
 
   /**

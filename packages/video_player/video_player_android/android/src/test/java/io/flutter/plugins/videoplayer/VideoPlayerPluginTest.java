@@ -125,12 +125,13 @@ public class VideoPlayerPluginTest {
     }
   }
 
-  /** A preload in flight for {@code uri}, as preloadIntoCache leaves it (not started here). */
+  /** A preload in flight for {@code uri}, as preloadIntoCache leaves it (no segment begun here). */
   @SuppressWarnings("unchecked")
   private ExactHlsSegmentDownloader preloadInFlight(String uri) throws Exception {
     ExactHlsSegmentDownloader downloader =
-        new ExactHlsSegmentDownloader(
-            RuntimeEnvironment.getApplication(), new CacheDataSource.Factory(), uri, 1);
+        spy(
+            new ExactHlsSegmentDownloader(
+                RuntimeEnvironment.getApplication(), new CacheDataSource.Factory(), uri, 1));
     Field field = VideoPlayerPlugin.class.getDeclaredField("preloadDownloadersByUri");
     field.setAccessible(true);
     ((Map<String, Downloader>) field.get(plugin)).put(uri, downloader);
@@ -142,7 +143,7 @@ public class VideoPlayerPluginTest {
     final String uri = "https://example.com/video.m3u8";
     final ExactHlsSegmentDownloader downloader = preloadInFlight(uri);
 
-    start(downloader);
+    when(downloader.hasBegunSegment()).thenReturn(true);
 
     plugin.cancelPreload(uri);
     assertFalse(downloader.isCanceled());
@@ -156,17 +157,11 @@ public class VideoPlayerPluginTest {
     assertTrue(downloader.isCanceled());
   }
 
-  /** Marks {@code downloader} as run by a thread: it has no cache, so the download itself fails. */
-  private static void start(ExactHlsSegmentDownloader downloader) {
-    assertThrows(Exception.class, () -> downloader.download(null));
-    assertTrue(downloader.isStarted());
-  }
-
   @Test
   public void aRunningPreloadDartDidNotCancel_goesOnForThePlayer() throws Exception {
     final String uri = "https://example.com/launch.m3u8";
     final ExactHlsSegmentDownloader downloader = preloadInFlight(uri);
-    start(downloader);
+    when(downloader.hasBegunSegment()).thenReturn(true);
 
     assertNotNull(plugin.handOffPreload(uri));
 
@@ -175,7 +170,7 @@ public class VideoPlayerPluginTest {
   }
 
   @Test
-  public void aPreloadStillQueuedAsThePlayerPrepares_isDropped() throws Exception {
+  public void aPreloadWithNoSegmentBegunAsThePlayerPrepares_isDropped() throws Exception {
     final String uri = "https://example.com/video.m3u8";
     final ExactHlsSegmentDownloader downloader = preloadInFlight(uri);
 
@@ -313,7 +308,7 @@ public class VideoPlayerPluginTest {
   public void theLaunchDownload_isHandedToThePlayerWhileItRuns() {
     VideoPlayerPlugin enginePlugin = new VideoPlayerPlugin();
     ExactHlsSegmentDownloader downloader = mock(ExactHlsSegmentDownloader.class);
-    when(downloader.isStarted()).thenReturn(true);
+    when(downloader.hasBegunSegment()).thenReturn(true);
     LaunchDownload.Video launch =
         new LaunchDownload.Video("https://example.com/launch.m3u8", downloader, null);
 

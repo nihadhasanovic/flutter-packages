@@ -607,9 +607,11 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
    * for the player, which waited for the part of the cache it was writing). Returns what stops it
    * once the player leaves the video, or null.
    *
-   * <p>One still waiting for a thread is dropped, as the player loads the video now. Handed over
-   * too, it started 7-28 s later in fast swiping at 20 Mbit/s, for a video long left, and kept both
-   * threads from the videos ahead.
+   * <p>One that has not asked for a segment is dropped, as the player loads the video now. Handed
+   * over while it waited for a thread, it started 7-28 s later in fast swiping at 20 Mbit/s, for a
+   * video long left, and kept both threads from the videos ahead. Handed over while it waited for
+   * the players, it began the segment as the player asked for it, which then waited for a whole
+   * {@link #PREFETCH_FRAGMENT_BYTES} file where its first frame takes 60-120 KB.
    */
   @VisibleForTesting
   @Nullable
@@ -623,7 +625,7 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
       return null;
     }
     if (!(downloader instanceof ExactHlsSegmentDownloader)
-        || !((ExactHlsSegmentDownloader) downloader).isStarted()) {
+        || !((ExactHlsSegmentDownloader) downloader).hasBegunSegment()) {
       downloader.cancel();
       return null;
     }

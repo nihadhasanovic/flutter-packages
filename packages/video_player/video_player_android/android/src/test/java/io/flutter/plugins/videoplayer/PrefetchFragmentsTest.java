@@ -24,6 +24,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -121,6 +122,43 @@ public final class PrefetchFragmentsTest {
     }
   }
 
+  /**
+   * Its playlists read, a download has not begun its segment: a player that prepares then loads it.
+   */
+  @Test
+  public void aDownloadBeginsItsSegmentAsItAsksForIt() throws Exception {
+    AtomicBoolean begunWithThePlaylists = new AtomicBoolean(true);
+    ExactHlsSegmentDownloader download = downloader(new StallingSegment(300 * 1024));
+    download.setOnPlaylistsCached(() -> begunWithThePlaylists.set(download.hasBegunSegment()));
+
+    download(download);
+
+    assertFalse(begunWithThePlaylists.get());
+    assertTrue(download.hasBegunSegment());
+  }
+
+  /** A download of one segment, {@link #SEGMENT}, whose playlist is in memory. */
+  private ExactHlsSegmentDownloader downloader(StallingSegment network) {
+    network.resume.countDown();
+    return new ExactHlsSegmentDownloader(
+        RuntimeEnvironment.getApplication(),
+        VideoPlayerPlugin.prefetchCacheDataSourceFactory(cache, () -> network),
+        "https://cdn.example/abc_720.m3u8",
+        1);
+  }
+
+  private static void download(ExactHlsSegmentDownloader download) throws IOException {
+    String playlist =
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nabc_720_0.ts\n#EXT-X-ENDLIST\n";
+    PlaylistMemory.put(
+        Uri.parse("https://cdn.example/abc_720.m3u8"), playlist.getBytes(StandardCharsets.UTF_8));
+    try {
+      download.download(null);
+    } finally {
+      PlaylistMemory.clear();
+    }
+  }
+
   /** A playlist fetched ahead into memory is written to the cache without a request. */
   @Test
   public void aPlaylistInMemoryIsNotFetchedAgain() throws Exception {
@@ -144,11 +182,17 @@ public final class PrefetchFragmentsTest {
   private static final class StallingSegment extends BaseDataSource {
     final CountDownLatch stalled = new CountDownLatch(1);
     final CountDownLatch resume = new CountDownLatch(1);
+    private final int bytes;
     private long position;
     @Nullable private Uri uri;
 
     StallingSegment() {
+      this(SEGMENT_BYTES);
+    }
+
+    StallingSegment(int bytes) {
       super(/* isNetwork= */ true);
+      this.bytes = bytes;
     }
 
     static final byte[] BYTES = new byte[SEGMENT_BYTES];
@@ -161,12 +205,12 @@ public final class PrefetchFragmentsTest {
     public long open(@NonNull DataSpec dataSpec) {
       uri = dataSpec.uri;
       position = dataSpec.position;
-      return SEGMENT_BYTES - position;
+      return bytes - position;
     }
 
     @Override
     public int read(@NonNull byte[] buffer, int offset, int length) throws IOException {
-      if (position >= SEGMENT_BYTES) return C.RESULT_END_OF_INPUT;
+      if (position >= bytes) return C.RESULT_END_OF_INPUT;
       if (position >= SENT_BEFORE_THE_STALL) {
         stalled.countDown();
         try {
@@ -175,7 +219,7 @@ public final class PrefetchFragmentsTest {
           throw new IOException(e);
         }
       }
-      int n = (int) Math.min(length, Math.min(SEGMENT_BYTES - position, 16 * 1024));
+      int n = (int) Math.min(length, Math.min(bytes - position, 16 * 1024));
       System.arraycopy(BYTES, (int) position, buffer, offset, n);
       position += n;
       return n;
