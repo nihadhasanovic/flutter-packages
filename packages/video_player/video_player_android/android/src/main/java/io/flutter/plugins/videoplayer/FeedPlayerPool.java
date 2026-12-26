@@ -84,6 +84,9 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
 
   @Nullable private Map<String, Object> launchSetup;
 
+  /** The setup in {@link #setupFile}, or null while unknown. */
+  @Nullable private Map<String, Object> savedSetup;
+
   /** What the first player told about that video before Dart had it. */
   private final List<Map<String, Object>> launchEvents = new ArrayList<>();
 
@@ -160,6 +163,12 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
     switch (call.method) {
       case "prepare":
         Map<String, Object> load = call.arguments();
+        if (player.id == 0 && launchSetup != null) {
+          // Taken over without a create call, which else brings the app's current buffer options.
+          Map<String, Object> setup = new HashMap<>(launchSetup);
+          setup.put("buffer", load.get("buffer"));
+          saveSetup(setup);
+        }
         if (player.id == 0 && generation(load) == loadedWithCreate) {
           loadedWithCreate = -1;
         } else if (player.id == 0 && isLaunchVideo(load)) {
@@ -237,9 +246,7 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
     boolean isLaunchVideo = false;
     if (firstLoad != null) {
       Map<String, Object> setup = setupOf(arguments, firstLoad);
-      if (!setup.equals(launchSetup)) {
-        new Thread(() -> writeSetup(context, setup), TAG).start();
-      }
+      saveSetup(setup);
       if (launchSetup != null && !isSamePool(setup, launchSetup)) {
         // The app's settings changed since the last launch.
         releasePlayers();
@@ -323,6 +330,7 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
       prepare(players.get(0), load);
       launchUrl = url;
       launchSetup = setup;
+      savedSetup = setup;
       tellLaunchVideo();
     } catch (RuntimeException e) {
       // Best effort: another app version may have saved the setup. Dart's create call follows.
@@ -403,6 +411,13 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
       // None yet, or damaged.
       return null;
     }
+  }
+
+  /** Keeps {@code setup} for the next launch, unless it is there already. */
+  private void saveSetup(@NonNull Map<String, Object> setup) {
+    if (setup.equals(savedSetup)) return;
+    savedSetup = setup;
+    new Thread(() -> writeSetup(context, setup), TAG).start();
   }
 
   private static void writeSetup(@NonNull Context context, @NonNull Map<String, Object> setup) {

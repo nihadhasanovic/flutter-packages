@@ -477,6 +477,31 @@ public class FeedPlayerPoolTest {
     launch.dispose();
   }
 
+  // Without a create call nothing else brings them: each launch kept those of an old one.
+  @Test
+  public void newBufferOptions_reachTheNextLaunchWithoutACreateCall() throws InterruptedException {
+    Map<String, Object> setup = savedSetup();
+    FeedPlayerPool launch = newPool(mock(BinaryMessenger.class));
+    launch.loadAtLaunch(LAUNCH_URL, setup);
+    launch.onMethodCall(new MethodCall("launch", null), mock(MethodChannel.Result.class));
+
+    Map<String, Object> load = loadOf(createWith(LAUNCH_URL, 0));
+    Map<String, Object> newBuffer = buffer();
+    newBuffer.put("playingMaxBufferMs", 12_345);
+    load.put("buffer", newBuffer);
+    launch.onMethodCall(new MethodCall("prepare", load), mock(MethodChannel.Result.class));
+
+    Map<String, Object> expected = new HashMap<>(setup);
+    expected.put("buffer", newBuffer);
+    Map<String, Object> next = null;
+    for (int i = 0; i < 200 && !expected.equals(next); i++) {
+      Thread.sleep(10);
+      next = FeedPlayerPool.readSetup(RuntimeEnvironment.getApplication());
+    }
+    assertEquals(expected, next);
+    launch.dispose();
+  }
+
   @Test
   public void aLaunchVideoDartWasToldOf_failsWhenStoppedInTheBackground()
       throws InterruptedException {
