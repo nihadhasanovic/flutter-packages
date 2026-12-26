@@ -434,6 +434,10 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
       event.put("generation", launchVideoGeneration);
     }
     channel.invokeMethod("event", event);
+    // Back from the background, the video on screen moves: the ones beside it load again.
+    if ("moving".equals(event.get("type"))) {
+      for (PooledPlayer player : players) player.prepareStoppedInBackground();
+    }
   }
 
   @SuppressWarnings("unchecked")
@@ -487,7 +491,7 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
    * Gives the hardware decoders back while the app is in the background, as every player is paused
    * there, except the focused player's: stopped, it started again on a new decoder at the return
    * and its video moved 610-640 ms after play (Galaxy S26, Xiaomi 13 Lite), against at once when
-   * kept paused at its frame.
+   * kept paused at its frame. The others load again once a video moves ({@link #onPlayerEvent}).
    */
   @Override
   public void onTrimMemory(int level) {
@@ -497,7 +501,7 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
       // Stopped before Dart has it, the launch video loads anew with Dart's call.
       if (launchUrl != null) onPlayerEvent(launchVideoStopped());
       for (PooledPlayer player : players) {
-        if (player.id != focusedPlayer || !player.hasFirstFrame()) player.stop();
+        if (player.id != focusedPlayer || !player.hasFirstFrame()) player.stopInBackground();
       }
     }
   }

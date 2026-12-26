@@ -157,6 +157,47 @@ public class FeedPlayerPoolTest {
   }
 
   @Test
+  public void backFromTheBackground_theVideosBesideThePlayingOneLoadAgain() {
+    for (int player = 0; player < PLAYERS; player++) {
+      call("prepare", load(player));
+      when(players.get(player).getPlaybackState()).thenReturn(Player.STATE_READY);
+    }
+    call("park", 2);
+    clearInvocations(players.get(1), players.get(2));
+
+    pool.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND);
+    for (ExoPlayer player : players) when(player.getPlaybackState()).thenReturn(Player.STATE_IDLE);
+    pool.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND);
+    verify(players.get(1), times(2)).stop();
+    verify(players.get(1), never()).prepare();
+
+    call("play", 0);
+    verify(players.get(1), never()).prepare();
+    moves(0);
+
+    verify(players.get(1)).prepare();
+    // Out of the feed's window: it loads nothing until it is given another video.
+    verify(players.get(2), never()).prepare();
+  }
+
+  // Left while the video on screen still loaded: the app only focuses it again, and plays it once
+  // it is ready.
+  @Test
+  public void backFromTheBackground_theVideoOnScreenThatWasLoadingLoadsAgain() {
+    call("prepare", load(0));
+    when(players.get(0).getPlaybackState()).thenReturn(Player.STATE_BUFFERING);
+    call("focus", 0);
+    call("pause", 0);
+    clearInvocations(players.get(0));
+
+    pool.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND);
+    when(players.get(0).getPlaybackState()).thenReturn(Player.STATE_IDLE);
+    call("focus", 0);
+
+    verify(players.get(0)).prepare();
+  }
+
+  @Test
   public void aVideoLoadsWithTheVolumeSentWithIt() {
     Map<String, Object> muted = load(1);
     muted.put("volume", 0.0);

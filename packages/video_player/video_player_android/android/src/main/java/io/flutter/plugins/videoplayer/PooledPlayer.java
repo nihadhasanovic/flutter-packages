@@ -109,6 +109,12 @@ final class PooledPlayer
   /** The video's `mixWithOthers` option: its sound never takes audio focus (chat videos). */
   private boolean mixWithOthers;
 
+  /** Its video left the feed's window ({@link #park}). Main thread. */
+  private boolean isParked;
+
+  /** Stopped in the background with a video the feed counts as loaded. Main thread. */
+  private boolean isStoppedInBackground;
+
   /** Stops the preload that went on for this player's video, if one did. Main thread. */
   @Nullable private Runnable stopPreload;
 
@@ -188,6 +194,8 @@ final class PooledPlayer
     this.stopPreload = stopPreload;
     this.generation = generation;
     this.mixWithOthers = mixWithOthers;
+    isParked = false;
+    isStoppedInBackground = false;
     isReady = false;
     isStalled = false;
     hasFirstFrame = false;
@@ -285,6 +293,7 @@ final class PooledPlayer
     heldLoads.setHeld(false);
     NetworkPriority.setLeft(player, false);
     setFocused(true);
+    prepareStoppedInBackground();
   }
 
   /** The user is not on this video: it loads only while the one they are on has enough buffer. */
@@ -326,6 +335,8 @@ final class PooledPlayer
    */
   void park() {
     leave();
+    isParked = true;
+    isStoppedInBackground = false;
     setFocused(false);
     player.pause();
     if (roleAwareLoadControl != null) {
@@ -366,9 +377,31 @@ final class PooledPlayer
   /** Frees the decoder and the buffered video, as in the background. The next play prepares again. */
   void stop() {
     stopPreload();
+    isStoppedInBackground = false;
     setFocused(false);
     player.stop();
     heldLoads.endVideo();
+  }
+
+  /**
+   * {@link #stop} while the app is in the background. The feed still counts the video as loaded:
+   * swiped to after the return, it stood on its frame until its player had started again.
+   */
+  void stopInBackground() {
+    int state = player.getPlaybackState();
+    // Stopped already by an earlier trim, it still loads again.
+    boolean loadsAgain =
+        isStoppedInBackground
+            || (!isParked && (state == Player.STATE_BUFFERING || state == Player.STATE_READY));
+    stop();
+    isStoppedInBackground = loadsAgain;
+  }
+
+  /** Loads the video {@link #stopInBackground} stopped again, paused where it was. */
+  void prepareStoppedInBackground() {
+    if (!isStoppedInBackground) return;
+    isStoppedInBackground = false;
+    if (player.getPlaybackState() == Player.STATE_IDLE) player.prepare();
   }
 
   void release() {
