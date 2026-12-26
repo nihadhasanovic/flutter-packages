@@ -95,6 +95,10 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
   // defaults apply unchanged.
   BOOL _hasBufferConfiguration;
   NSTimeInterval _preloadForwardBufferDuration;
+  // Whether the playing video has played long enough for its full forward buffer.
+  BOOL _hasPlayedPastStart;
+  // Tells a start's ramp apart from the ramps of later starts.
+  NSUInteger _startGeneration;
 }
 
 - (instancetype)initWithPlayerItem:(NSObject<FVPAVPlayerItem> *)item
@@ -488,6 +492,9 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
 #pragma mark - FVPVideoPlayerInstanceApi
 
 - (void)playWithError:(FlutterError *_Nullable *_Nonnull)error {
+  if (!_isPlaying) {
+    [self rampForwardBufferAfterStart];
+  }
   _isPlaying = YES;
   [self applyForwardBufferForCurrentRole];
   [self updatePlayingState];
@@ -509,20 +516,48 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
   [self applyForwardBufferForCurrentRole];
 }
 
+/// Seconds the playing video of a feed buffers ahead. Left to AVFoundation (0), it loads the whole
+/// video on Wi-Fi, which a swipe then throws away.
+static const NSTimeInterval FVPPlayingForwardBufferDuration = 10;
+
+/// Until a video has played FVPStartRampDelay seconds it buffers only one 4 s segment ahead: most
+/// videos swiped past go within seconds, and the next ones need the connection meanwhile.
+static const NSTimeInterval FVPStartForwardBufferDuration = 4;
+static const NSTimeInterval FVPStartRampDelay = 2;
+
 /// A feed keeps several players alive around the current video. Without a limit every paused,
 /// preloaded player keeps downloading as much as AVFoundation decides, competing with the video
-/// on screen for bandwidth. While paused, buffer only the preload duration; while playing, let
-/// AVFoundation choose (0), as it always did.
+/// on screen for bandwidth. While paused, buffer only the preload duration.
 - (void)applyForwardBufferForCurrentRole {
   if (!_hasBufferConfiguration) {
     return;
   }
-  NSTimeInterval duration = _isPlaying ? 0 : _preloadForwardBufferDuration;
+  NSTimeInterval playingDuration =
+      _hasPlayedPastStart ? FVPPlayingForwardBufferDuration : FVPStartForwardBufferDuration;
+  NSTimeInterval duration = _isPlaying ? playingDuration : _preloadForwardBufferDuration;
   AVPlayerItem *item = _player.currentItem;
   if (item != nil && item.preferredForwardBufferDuration != duration) {
     item.preferredForwardBufferDuration = duration;
     os_log_debug(FVPVideoPipelineLog(), "fwdbuf sec=%.1f playing=%d", duration, _isPlaying);
   }
+}
+
+/// Starts a video on FVPStartForwardBufferDuration and raises it once the video has played
+/// FVPStartRampDelay seconds without a pause.
+- (void)rampForwardBufferAfterStart {
+  _hasPlayedPastStart = NO;
+  NSUInteger generation = ++_startGeneration;
+  __weak typeof(self) weakSelf = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(FVPStartRampDelay * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   typeof(self) strongSelf = weakSelf;
+                   if (strongSelf == nil || !strongSelf->_isPlaying ||
+                       generation != strongSelf->_startGeneration) {
+                     return;
+                   }
+                   strongSelf->_hasPlayedPastStart = YES;
+                   [strongSelf applyForwardBufferForCurrentRole];
+                 });
 }
 
 - (nullable NSNumber *)position:(FlutterError *_Nullable *_Nonnull)error {

@@ -402,6 +402,29 @@ private let hlsAudioTestURI =
     #expect(inspectableAVPlayer.lastSeekTime == CMTimeMake(value: 1234, timescale: 1000))
   }
 
+  @Test func playingFeedVideoBuffersLittleAtTheStartAndTenSecondsAfterIt() async throws {
+    let item = AVPlayerItem(url: URL(string: mp4TestURI)!)
+    let player = FVPVideoPlayer(
+      playerItem: StubPlayerItem(),
+      avFactory: StubFVPAVFactory(player: AVPlayer(playerItem: item)),
+      viewProvider: StubViewProvider())
+    player.eventListener = StubEventListener()
+    player.configureBuffering(
+      preloadForwardBufferDuration: 2, automaticallyWaitsToMinimizeStalling: true)
+    #expect(item.preferredForwardBufferDuration == 2)
+
+    var error: FlutterError?
+    player.playWithError(&error)
+    #expect(item.preferredForwardBufferDuration == 4)
+    try await Task.sleep(nanoseconds: 2_300_000_000)
+    #expect(item.preferredForwardBufferDuration == 10)
+
+    player.pauseWithError(&error)
+    #expect(item.preferredForwardBufferDuration == 2)
+    player.playWithError(&error)
+    #expect(item.preferredForwardBufferDuration == 4)
+  }
+
   @Test func setPreventsDisplaySleepDuringVideoPlayback() {
     let stubAVFactory = StubFVPAVFactory(player: AVPlayer())
     let player = FVPVideoPlayer(
