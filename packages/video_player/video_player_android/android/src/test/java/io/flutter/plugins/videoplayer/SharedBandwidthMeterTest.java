@@ -84,6 +84,10 @@ public final class SharedBandwidthMeterTest {
     assertEquals(100_000_000, keptSpeed());
 
     ShadowSystemClock.advanceBy(Duration.ofMillis(SharedBandwidthMeter.SAVE_INTERVAL_MS));
+    // Nothing was loaded meanwhile: still the start.
+    keeper.keep(50, 1_000, 25_000_000);
+    assertEquals(100_000_000, keptSpeed());
+
     keeper.keep(50, 1_000_000, 80_000_000);
     keeper.keep(50, 1_000_000, 60_000_000);
     assertEquals(80_000_000, keptSpeed());

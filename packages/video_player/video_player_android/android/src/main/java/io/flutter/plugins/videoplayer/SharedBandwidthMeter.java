@@ -72,7 +72,7 @@ final class SharedBandwidthMeter {
   static final class WifiSpeedKeeper {
     private final Context app;
 
-    // Not at once: until it has measured enough, the meter reports the start it was given.
+    // Not at once: the first measurements are of a few small files.
     private long keptAtMs = SystemClock.elapsedRealtime();
 
     WifiSpeedKeeper(@NonNull Context app) {
@@ -82,7 +82,9 @@ final class SharedBandwidthMeter {
     void keep(int elapsedMs, long bytesTransferred, long bitrateEstimate) {
       long nowMs = SystemClock.elapsedRealtime();
       if (nowMs - keptAtMs < SAVE_INTERVAL_MS
-          || NetworkTypeObserver.getInstance(app).getNetworkType() != C.NETWORK_TYPE_WIFI) {
+          || NetworkTypeObserver.getInstance(app).getNetworkType() != C.NETWORK_TYPE_WIFI
+          // Not measured yet: the meter reports the start it was given.
+          || bitrateEstimate == startBitrate(app, C.NETWORK_TYPE_WIFI)) {
         return;
       }
       keptAtMs = nowMs;
