@@ -33,6 +33,20 @@ static BOOL FVPURLIsCacheableRemoteResource(NSURL *url) {
   return [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
 }
 
+/// Cancels a prefetch on a global queue, never on the calling (main) thread. SJMediaCacheServer
+/// takes its reader locks in one order to cancel and in the opposite order when a download of
+/// that prefetch ends: a cancel that met one on the main thread froze the app until iOS killed it.
+/// Off the main thread such a collision holds up that prefetch only.
+static void FVPCancelPrefetchTask(id<MCSPrefetchTask> _Nullable task) {
+  if (task == nil) {
+    return;
+  }
+  // A player for the same video often follows, and reads what the prefetch has written so far.
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    [task cancel];
+  });
+}
+
 /// Bumped whenever the variant selection policy changes in a way that makes previously cached
 /// assets undesirable. SJMediaCacheServer pins the variant it selected for an asset when it first
 /// writes the asset's proxy playlist, so assets cached under an older policy would keep their old
@@ -347,7 +361,7 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
                                             ofType:MCSDataTypeHLS];
   }
 
-  [self.prefetchTasksByURL[uri] cancel];
+  FVPCancelPrefetchTask(self.prefetchTasksByURL[uri]);
   __weak typeof(self) weakSelf = self;
   CFTimeInterval start = CACurrentMediaTime();
   NSString *file = assetURL.lastPathComponent;
@@ -383,7 +397,7 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
 }
 
 - (void)cancelPreloadForURL:(NSString *)uri {
-  [self.prefetchTasksByURL[uri] cancel];
+  FVPCancelPrefetchTask(self.prefetchTasksByURL[uri]);
   [self.prefetchTasksByURL removeObjectForKey:uri];
 }
 

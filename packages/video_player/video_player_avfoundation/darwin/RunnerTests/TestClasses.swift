@@ -297,3 +297,17 @@ final class StubTexture: NSObject, FlutterTexture {
     return nil
   }
 }
+
+/// A prefetch whose cancel blocks, as one that meets a finishing download does.
+final class BlockedPrefetchTask: NSObject, @unchecked Sendable {
+  let cancelStarted = DispatchSemaphore(value: 0)
+  let unblock = DispatchSemaphore(value: 0)
+  private(set) var cancelledOnMainThread = false
+
+  @objc func cancel() {
+    cancelledOnMainThread = Thread.isMainThread
+    cancelStarted.signal()
+    // Bounded, so that a cancel on the main thread fails the test rather than hang it.
+    _ = unblock.wait(timeout: .now() + 2)
+  }
+}

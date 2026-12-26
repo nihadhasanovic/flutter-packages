@@ -686,6 +686,22 @@ private let hlsAudioTestURI =
     }
   #endif
 
+  // The cache server can deadlock while it cancels a prefetch, so the caller (the main thread) must
+  // not wait for it.
+  @Test func cancelPreloadDoesNotWaitForTheCacheServer() throws {
+    let uri = hlsTestURI
+    let task = BlockedPrefetchTask()
+    let cacheManager = VideoPlayerCacheManager()
+    cacheManager.setValue(
+      NSMutableDictionary(object: task, forKey: uri as NSString), forKey: "prefetchTasksByURL")
+
+    cacheManager.cancelPreload(forURL: uri)
+
+    #expect(task.cancelStarted.wait(timeout: .now() + 5) == .success)
+    #expect(!task.cancelledOnMainThread)
+    task.unblock.signal()
+  }
+
   // MARK: - Audio Track Tests
 
   // Tests getAudioTracks with a regular MP4 video file using real AVFoundation.
