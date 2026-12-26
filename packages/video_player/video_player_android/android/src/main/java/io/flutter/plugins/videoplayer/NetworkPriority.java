@@ -142,6 +142,11 @@ final class NetworkPriority {
     }
   }
 
+  /** Whether the network is a fast one ({@link #FAST_NETWORK_BPS}), as last looked at. Any thread. */
+  static boolean isFastNetwork() {
+    return fastNetwork;
+  }
+
   /** Whether a video is playing or about to (a player set to play). Any thread. */
   static boolean isAnyPlaying() {
     return playing;

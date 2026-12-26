@@ -16,6 +16,7 @@ import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.FileDataSource;
 import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.datasource.cache.CacheWriter;
+import androidx.media3.datasource.cache.ContentMetadata;
 import androidx.media3.datasource.cache.NoOpCacheEvictor;
 import androidx.media3.datasource.cache.SimpleCache;
 import java.io.File;
@@ -122,6 +123,32 @@ public final class PrefetchFragmentsTest {
     }
   }
 
+  /** A player that waits for the prefetch's next file waits for less of it on a slow network. */
+  @Test
+  public void theFilesAreSmallerOnASlowNetwork() throws Exception {
+    assertEquals(64 * 1024, firstFileBytes(/* isFastNetwork= */ false, SEGMENT));
+    Uri other = Uri.parse("https://cdn.example/def_720_0.ts");
+    assertEquals(256 * 1024, firstFileBytes(/* isFastNetwork= */ true, other));
+  }
+
+  private long firstFileBytes(boolean isFastNetwork, Uri segment) throws IOException {
+    StallingSegment network = new StallingSegment();
+    network.resume.countDown();
+    NetworkPriority.setFastNetworkForTest(isFastNetwork);
+    try {
+      new CacheWriter(
+              VideoPlayerPlugin.prefetchCacheDataSourceFactory(cache, () -> network)
+                  .createDataSourceForDownloading(),
+              ExactHlsSegmentDownloader.segmentDataSpec(segment, 0, C.LENGTH_UNSET),
+              null,
+              null)
+          .cache();
+    } finally {
+      NetworkPriority.setFastNetworkForTest(false);
+    }
+    return cache.getCachedSpans(segment.toString()).first().length;
+  }
+
   /**
    * Its playlists read, a download has not begun its segment: a player that prepares then loads it.
    */
@@ -135,6 +162,46 @@ public final class PrefetchFragmentsTest {
 
     assertFalse(begunWithThePlaylists.get());
     assertTrue(download.hasBegunSegment());
+  }
+
+  @Test
+  public void onASlowNetworkADownloadAheadTakesTheSegmentsHead() throws Exception {
+    download(downloader(new StallingSegment(300 * 1024)));
+
+    assertEquals(256 * 1024, cache.getCachedBytes(SEGMENT.toString(), 0, C.LENGTH_UNSET));
+  }
+
+  @Test
+  public void onAFastNetworkADownloadAheadTakesTheWholeSegment() throws Exception {
+    NetworkPriority.setFastNetworkForTest(true);
+    try {
+      download(downloader(new StallingSegment(300 * 1024)));
+    } finally {
+      NetworkPriority.setFastNetworkForTest(false);
+    }
+
+    assertEquals(300 * 1024, cache.getCachedBytes(SEGMENT.toString(), 0, C.LENGTH_UNSET));
+  }
+
+  /** The player then ends the segment there instead of asking the network for more of it. */
+  @Test
+  public void aSegmentShorterThanTheHead_isWholeAndItsLengthKnown() throws Exception {
+    download(downloader(new StallingSegment(100 * 1024)));
+
+    assertEquals(
+        100 * 1024,
+        ContentMetadata.getContentLength(cache.getContentMetadata(SEGMENT.toString())));
+  }
+
+  /** A download handed to the video's player before its segment began is that player's own load. */
+  @Test
+  public void aDownloadHandedOver_takesTheWholeSegment() throws Exception {
+    ExactHlsSegmentDownloader download = downloader(new StallingSegment(300 * 1024));
+    download.handOff();
+
+    download(download);
+
+    assertEquals(300 * 1024, cache.getCachedBytes(SEGMENT.toString(), 0, C.LENGTH_UNSET));
   }
 
   /** A download of one segment, {@link #SEGMENT}, whose playlist is in memory. */

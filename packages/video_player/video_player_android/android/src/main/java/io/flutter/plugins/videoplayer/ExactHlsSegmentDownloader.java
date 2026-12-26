@@ -52,6 +52,13 @@ import java.util.regex.Pattern;
 final class ExactHlsSegmentDownloader implements Downloader {
   private static final int BUFFER_SIZE_BYTES = 128 * 1024;
 
+  /**
+   * How much of a segment is downloaded ahead on a slow network: a first frame needs 60-170 KB, and
+   * at 5 Mbit/s whole segments kept the link from the videos swiped to next. The player loads the
+   * rest once the video is played.
+   */
+  @VisibleForTesting static final long SLOW_NETWORK_SEGMENT_BYTES = 256 * 1024;
+
   /** Fraction of the bandwidth estimate a variant's bitrate may use; matches ABR's default. */
   static final double BANDWIDTH_FRACTION = 0.85;
 
@@ -188,6 +195,9 @@ final class ExactHlsSegmentDownloader implements Downloader {
       }
       if (dataSpec.isFlagSet(DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)) {
         segmentBegun = true;
+        if (!handedOff && !NetworkPriority.isFastNetwork()) {
+          dataSpec = headOf(dataSpec);
+        }
       }
       CacheWriter writer =
           new CacheWriter(dataSource, dataSpec, new byte[BUFFER_SIZE_BYTES], yieldToPlayers);
@@ -381,6 +391,14 @@ final class ExactHlsSegmentDownloader implements Downloader {
         .setLength(length)
         .setFlags(DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)
         .build();
+  }
+
+  /** The first {@link #SLOW_NETWORK_SEGMENT_BYTES} of {@code segment}, or all of a shorter one. */
+  @VisibleForTesting
+  static DataSpec headOf(@NonNull DataSpec segment) {
+    return segment.length != C.LENGTH_UNSET && segment.length <= SLOW_NETWORK_SEGMENT_BYTES
+        ? segment
+        : segment.subrange(0, SLOW_NETWORK_SEGMENT_BYTES);
   }
 
   /**

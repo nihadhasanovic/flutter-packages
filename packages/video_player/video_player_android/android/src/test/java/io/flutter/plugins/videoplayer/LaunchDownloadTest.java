@@ -9,6 +9,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import android.content.Context;
+import androidx.media3.common.C;
 import androidx.media3.common.util.NetworkTypeObserver;
 import androidx.media3.datasource.cache.ContentMetadata;
 import androidx.media3.datasource.cache.SimpleCache;
@@ -36,6 +37,9 @@ import org.robolectric.RuntimeEnvironment;
 
 @RunWith(RobolectricTestRunner.class)
 public class LaunchDownloadTest {
+  /** More than a download ahead takes on a slow network. */
+  private static final int SEGMENT_BYTES = 300 * 1024;
+
   private static final Map<String, String> FILES =
       Map.of(
           "/v.m3u8",
@@ -47,7 +51,7 @@ public class LaunchDownloadTest {
           "/v_720.m3u8",
           "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nv_720_00001.ts\n#EXT-X-ENDLIST\n",
           "/v_720_00001.ts",
-          "segment");
+          "s".repeat(SEGMENT_BYTES));
 
   private final Context context = RuntimeEnvironment.getApplication();
   private final List<String> requests = Collections.synchronizedList(new ArrayList<>());
@@ -99,6 +103,16 @@ public class LaunchDownloadTest {
 
     assertEquals(url, launch.uri);
     assertEquals(List.of("/v.m3u8", "/v_720.m3u8", "/v_720_00001.ts", "/v_540.m3u8"), requests);
+  }
+
+  @Test
+  public void onASlowNetwork_itTakesTheWholeSegment() throws Exception {
+    LaunchDownload.start(context).video.get(5, TimeUnit.SECONDS).ended.get(5, TimeUnit.SECONDS);
+
+    SimpleCache cache =
+        SimpleCacheSingleton.getInstance(context, 1000000, "launch_test").simpleCache;
+    String segment = url.replace("v.m3u8", "v_720_00001.ts");
+    assertEquals(SEGMENT_BYTES, cache.getCachedBytes(segment, 0, C.LENGTH_UNSET));
   }
 
   @Test

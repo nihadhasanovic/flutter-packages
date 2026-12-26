@@ -85,6 +85,8 @@ final class LaunchDownload {
                   cache, CountingDataSource.wrap(network)),
               saved.uri,
               1);
+      // The first video on screen, and nothing else loads yet: its whole segment, on any network.
+      downloader.handOff();
       started = new Video(saved.uri, downloader, FeedPlayerPool.readSetup(context));
       CompletableFuture<Void> playlistsCached = started.playlistsCached;
       downloader.setOnPlaylistsCached(() -> playlistsCached.complete(null));

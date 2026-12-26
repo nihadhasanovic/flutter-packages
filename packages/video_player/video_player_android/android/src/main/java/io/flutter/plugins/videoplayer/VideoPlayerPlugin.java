@@ -74,6 +74,12 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
    */
   @VisibleForTesting static final long PREFETCH_FRAGMENT_BYTES = 256 * 1024;
 
+  /**
+   * The same on a slow network, where 256 KB take up to half a second: a first frame needs 60-120
+   * KB of them.
+   */
+  @VisibleForTesting static final long SLOW_NETWORK_FRAGMENT_BYTES = 64 * 1024;
+
   /** Canceled preloads within {@link #HAND_OFF_MS}, by URI. Main thread. */
   private final Map<String, Downloader> handOffs = new ConcurrentHashMap<>();
 
@@ -583,7 +589,8 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
   }
 
   /**
-   * The cache source a segment prefetch writes through, in {@link #PREFETCH_FRAGMENT_BYTES} files.
+   * The cache source a segment prefetch writes through, in {@link #PREFETCH_FRAGMENT_BYTES} files,
+   * or {@link #SLOW_NETWORK_FRAGMENT_BYTES} ones.
    * No explicit CacheKeyFactory - defaults to URI-based keys, same as
    * CacheDataSourceFactory.createDataSource() (which also passes a null factory), so preload and
    * playback resolve to identical cache keys. Playlists fetched ahead ({@link PlaylistMemory}) come
@@ -598,7 +605,12 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
         .setUpstreamDataSourceFactory(
             () -> new PlaylistMemory.ServingDataSource(network.createDataSource()))
         .setCacheWriteDataSinkFactory(
-            new CacheDataSink.Factory().setCache(cache).setFragmentSize(PREFETCH_FRAGMENT_BYTES));
+            () ->
+                new CacheDataSink(
+                    cache,
+                    NetworkPriority.isFastNetwork()
+                        ? PREFETCH_FRAGMENT_BYTES
+                        : SLOW_NETWORK_FRAGMENT_BYTES));
   }
 
   /**
