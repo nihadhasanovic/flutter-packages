@@ -74,6 +74,13 @@ public final class VideoPlayerPlugin: NSObject, FlutterPlugin, AVFoundationVideo
   private let cacheManager = VideoPlayerCacheManager()
   // Answers the app's playback metrics queries; see PlaybackMetrics.
   private var metricsChannel: FlutterMethodChannel?
+  #if os(iOS)
+    // AVAudioSession reads and writes are synchronous calls to the audio server, and one waits for
+    // another that is running. setMixWithOthers comes with every player's initialize, which blocked
+    // the main thread for 20 to 70 ms while reels were swiped (iPhone 13), so they run here. Serial,
+    // so requests apply in the order they were made.
+    let audioSessionQueue = DispatchQueue(label: "dev.flutter.video_player.audio_session")
+  #endif
 
   public static func register(with registrar: FlutterPluginRegistrar) {
     let instance = VideoPlayerPlugin(registrar: registrar)
@@ -242,12 +249,15 @@ public final class VideoPlayerPlugin: NSObject, FlutterPlugin, AVFoundationVideo
   func initialize() throws {
     #if os(iOS)
       // Allow audio playback when the Ring/Silent switch is set to silent
-      upgradeAudioSessionCategory(
-        session: avFactory.sharedAudioSession(),
-        requestedCategory: .playback,
-        options: [],
-        clearOptions: []
-      )
+      let session = avFactory.sharedAudioSession()
+      audioSessionQueue.async {
+        upgradeAudioSessionCategory(
+          session: session,
+          requestedCategory: .playback,
+          options: [],
+          clearOptions: []
+        )
+      }
     #endif
 
     for player in playersByIdentifier.values {
@@ -294,20 +304,22 @@ public final class VideoPlayerPlugin: NSObject, FlutterPlugin, AVFoundationVideo
   func setMixWithOthers(_ mixWithOthers: Bool) throws {
     #if os(iOS)
       let session = avFactory.sharedAudioSession()
-      if mixWithOthers {
-        upgradeAudioSessionCategory(
-          session: session,
-          requestedCategory: session.category,
-          options: .mixWithOthers,
-          clearOptions: []
-        )
-      } else {
-        upgradeAudioSessionCategory(
-          session: session,
-          requestedCategory: session.category,
-          options: [],
-          clearOptions: .mixWithOthers
-        )
+      audioSessionQueue.async {
+        if mixWithOthers {
+          upgradeAudioSessionCategory(
+            session: session,
+            requestedCategory: session.category,
+            options: .mixWithOthers,
+            clearOptions: []
+          )
+        } else {
+          upgradeAudioSessionCategory(
+            session: session,
+            requestedCategory: session.category,
+            options: [],
+            clearOptions: .mixWithOthers
+          )
+        }
       }
     #endif
     // AVAudioSession doesn't exist on macOS, and audio always mixes, so just no-op.

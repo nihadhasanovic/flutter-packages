@@ -5,7 +5,9 @@
 import AVFoundation
 import Testing
 @preconcurrency @testable import video_player_avfoundation
-import video_player_avfoundation_objc
+#if canImport(video_player_avfoundation_objc)
+  import video_player_avfoundation_objc
+#endif
 
 #if os(iOS)
   import Flutter
@@ -646,6 +648,7 @@ private let hlsAudioTestURI =
       let videoPlayerPlugin = try createInitializedPlugin(avFactory: stubFactory)
 
       try videoPlayerPlugin.setMixWithOthers(true)
+      videoPlayerPlugin.audioSessionQueue.sync {}
       #expect(audioSession.category == .playAndRecord)
       #expect(audioSession.categoryOptions.contains(.defaultToSpeaker))
       #expect(audioSession.categoryOptions.contains(.mixWithOthers))
@@ -660,7 +663,26 @@ private let hlsAudioTestURI =
       let videoPlayerPlugin = try createInitializedPlugin(avFactory: stubFactory)
 
       try videoPlayerPlugin.setMixWithOthers(true)
+      videoPlayerPlugin.audioSessionQueue.sync {}
       #expect(!audioSession.setCategoryCalled)
+    }
+
+    // The audio session calls are synchronous calls to the audio server; they must not run on the
+    // caller's (main) thread, which Flutter draws on.
+    @Test func setMixWithOthersDoesNotTouchTheSessionOnTheCallingThread() throws {
+      let stubFactory = StubFVPAVFactory()
+      let audioSession = TestAudioSession()
+      stubFactory.audioSession = audioSession
+      audioSession.category = .playback
+      let videoPlayerPlugin = try createInitializedPlugin(avFactory: stubFactory)
+      videoPlayerPlugin.audioSessionQueue.sync {}
+
+      videoPlayerPlugin.audioSessionQueue.suspend()
+      try videoPlayerPlugin.setMixWithOthers(true)
+      #expect(!audioSession.categoryOptions.contains(.mixWithOthers))
+      videoPlayerPlugin.audioSessionQueue.resume()
+      videoPlayerPlugin.audioSessionQueue.sync {}
+      #expect(audioSession.categoryOptions.contains(.mixWithOthers))
     }
   #endif
 

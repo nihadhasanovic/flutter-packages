@@ -4,7 +4,9 @@
 
 import AVFoundation
 import Testing
-import video_player_avfoundation_objc
+#if canImport(video_player_avfoundation_objc)
+  import video_player_avfoundation_objc
+#endif
 
 @testable import video_player_avfoundation
 
