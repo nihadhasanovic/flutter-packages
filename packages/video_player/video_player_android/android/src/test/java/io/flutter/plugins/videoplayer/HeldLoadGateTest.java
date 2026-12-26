@@ -137,23 +137,39 @@ public final class HeldLoadGateTest {
     source.close();
   }
 
-  /** Serves {@code bytes} from any position, noting where each open started and each close. */
+  /**
+   * Serves {@code bytes} from any position, as a download or from the cache, noting where each open
+   * started and each close.
+   */
   private static final class RecordingSource implements DataSource {
     final List<Long> openedAt = new CopyOnWriteArrayList<>();
     volatile int closes;
     private final ByteArrayDataSource bytes;
+    private final boolean isNetwork;
+    private TransferListener listener;
+    private DataSpec dataSpec;
 
     RecordingSource(byte[] bytes) {
+      this(bytes, /* isNetwork= */ true);
+    }
+
+    RecordingSource(byte[] bytes, boolean isNetwork) {
       this.bytes = new ByteArrayDataSource(bytes);
+      this.isNetwork = isNetwork;
     }
 
     @Override
-    public void addTransferListener(TransferListener transferListener) {}
+    public void addTransferListener(TransferListener transferListener) {
+      listener = transferListener;
+    }
 
     @Override
     public long open(DataSpec dataSpec) throws IOException {
       openedAt.add(dataSpec.position);
-      return bytes.open(dataSpec);
+      this.dataSpec = dataSpec;
+      long length = bytes.open(dataSpec);
+      listener.onTransferStart(this, dataSpec, isNetwork);
+      return length;
     }
 
     @Override
@@ -170,6 +186,7 @@ public final class HeldLoadGateTest {
     public void close() {
       closes++;
       bytes.close();
+      listener.onTransferEnd(this, dataSpec, isNetwork);
     }
   }
 
@@ -201,6 +218,20 @@ public final class HeldLoadGateTest {
     assertArrayEquals(new byte[] {3, 4}, read);
     assertEquals(Arrays.asList(0L, 2L), upstream.openedAt);
     source.close();
+  }
+
+  @Test
+  public void aLeftVideoStillReadsWhatTheCacheHolds() throws Exception {
+    HeldLoadGate gate = new HeldLoadGate();
+    RecordingSource cache = new RecordingSource(new byte[] {1, 2, 3, 4}, /* isNetwork= */ false);
+    DataSource source = openAndReadTwo(gate, cache, 0);
+
+    gate.leave();
+    byte[] read = new byte[2];
+    Future<Integer> next = executor.submit(() -> source.read(read, 0, 2));
+    assertEquals(2, (int) next.get(1, TimeUnit.SECONDS));
+    assertArrayEquals(new byte[] {3, 4}, read);
+    assertEquals(0, cache.closes);
   }
 
   @Test

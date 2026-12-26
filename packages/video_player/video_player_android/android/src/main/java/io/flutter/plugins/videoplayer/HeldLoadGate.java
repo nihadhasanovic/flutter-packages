@@ -19,8 +19,9 @@ import java.util.Map;
 /**
  * Stops the segment downloads of a pooled player the user is not on. A video left (paused after
  * playing or focused, or parked) closes its download until the user comes back to it ({@link
- * #leave}). A video ahead that can start holds its reads while the video the user is on is short of
- * buffer ({@link NetworkPriority#shouldHeldVideoWait}).
+ * #leave}). What the cache holds of it still loads: put back to its start, it shows that frame as
+ * the user returns, not the one it was left at. A video ahead that can start holds its reads while
+ * the video the user is on is short of buffer ({@link NetworkPriority#shouldHeldVideoWait}).
  *
  * <p>The load control stops a paused player only between segments: a left video's segment still
  * downloading went on to its end beside the first segment of the video landed on. Swiped through
@@ -115,18 +116,41 @@ final class HeldLoadGate {
     return () -> new GatedDataSource(factory.createDataSource(), url, video);
   }
 
-  private final class GatedDataSource implements DataSource {
+  private final class GatedDataSource implements DataSource, TransferListener {
     private final DataSource upstream;
     private final String url;
     private final int ownVideo;
     @Nullable private DataSpec dataSpec;
     private long bytesRead;
     private boolean isUpstreamOpen;
+    /** Whether the bytes read now come from the network, not from the cache. */
+    private boolean isDownloading;
 
     GatedDataSource(@NonNull DataSource upstream, @NonNull String url, int ownVideo) {
       this.upstream = upstream;
       this.url = url;
       this.ownVideo = ownVideo;
+      upstream.addTransferListener(this);
+    }
+
+    @Override
+    public void onTransferInitializing(
+        @NonNull DataSource source, @NonNull DataSpec dataSpec, boolean isNetwork) {}
+
+    @Override
+    public void onTransferStart(
+        @NonNull DataSource source, @NonNull DataSpec dataSpec, boolean isNetwork) {
+      isDownloading = isNetwork;
+    }
+
+    @Override
+    public void onBytesTransferred(
+        @NonNull DataSource source, @NonNull DataSpec dataSpec, boolean isNetwork, int bytes) {}
+
+    @Override
+    public void onTransferEnd(
+        @NonNull DataSource source, @NonNull DataSpec dataSpec, boolean isNetwork) {
+      isDownloading = false;
     }
 
     @Override
@@ -147,7 +171,10 @@ final class HeldLoadGate {
     public int read(@NonNull byte[] buffer, int offset, int length) throws IOException {
       DataSpec spec = dataSpec;
       // A gzip body (a playlist) cannot be reopened at a byte position.
-      if (leftVideo == ownVideo && spec != null && !spec.isFlagSet(DataSpec.FLAG_ALLOW_GZIP)) {
+      if (isDownloading
+          && leftVideo == ownVideo
+          && spec != null
+          && !spec.isFlagSet(DataSpec.FLAG_ALLOW_GZIP)) {
         awaitReturn(spec);
       }
       long waited = await(url);
