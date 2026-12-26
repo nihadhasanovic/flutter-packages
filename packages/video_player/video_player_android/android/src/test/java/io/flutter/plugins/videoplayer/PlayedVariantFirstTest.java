@@ -15,6 +15,7 @@ import org.json.JSONObject;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
 
 @RunWith(RobolectricTestRunner.class)
 public final class PlayedVariantFirstTest {
@@ -45,6 +46,25 @@ public final class PlayedVariantFirstTest {
     assertEquals("abc_720.m3u8", firstListed(10_000_000, null));
     assertEquals("abc_540.m3u8", firstListed(2_000_000, null));
     assertEquals("abc_360.m3u8", firstListed(500_000, null));
+  }
+
+  @Test
+  public void thePlayersPlaylistComesInThatOrder() throws Exception {
+    // Only the second fits, whatever the network's estimate.
+    String master =
+        "#EXTM3U\n"
+            + "#EXT-X-STREAM-INF:BANDWIDTH=2000000000,RESOLUTION=720x1280\nabc_720.m3u8\n"
+            + "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=360x640\nabc_360.m3u8\n";
+    HlsMultivariantPlaylist playlist =
+        (HlsMultivariantPlaylist)
+            new PlayedVariantFirst(
+                    RuntimeEnvironment.getApplication(), null, "https://cdn.example/abc.m3u8")
+                .createPlaylistParser()
+                .parse(
+                    Uri.parse("https://cdn.example/abc.m3u8"),
+                    new ByteArrayInputStream(master.getBytes(StandardCharsets.UTF_8)));
+
+    assertEquals("abc_360.m3u8", playlist.variants.get(0).url.getLastPathSegment());
   }
 
   @Test

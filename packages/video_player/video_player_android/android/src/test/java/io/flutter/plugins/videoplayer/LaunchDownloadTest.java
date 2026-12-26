@@ -114,6 +114,8 @@ public class LaunchDownloadTest {
                 video.playlistsCached.thenRun(
                     () -> {
                       for (String key : cache.getKeys()) {
+                        // Not those of another test's server.
+                        if (!key.startsWith(url.replace("v.m3u8", ""))) continue;
                         lengths.add(
                             ContentMetadata.getContentLength(cache.getContentMetadata(key)));
                       }
