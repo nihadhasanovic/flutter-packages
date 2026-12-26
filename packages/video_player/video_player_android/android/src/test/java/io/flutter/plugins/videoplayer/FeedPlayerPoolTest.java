@@ -13,6 +13,7 @@ import static org.mockito.Mockito.*;
 
 import android.content.ComponentCallbacks2;
 import android.os.Looper;
+import android.view.Surface;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.Format;
 import androidx.media3.common.MediaItem;
@@ -57,6 +58,7 @@ public class FeedPlayerPoolTest {
 
   private final List<ExoPlayer> players = new ArrayList<>();
   private final List<LoadControl> loadControls = new ArrayList<>();
+  private final List<FeedRenderersFactory> renderers = new ArrayList<>();
   private MockedConstruction<ExoPlayer.Builder> builders;
   private FeedPlayerPool pool;
   private long generation;
@@ -67,6 +69,7 @@ public class FeedPlayerPoolTest {
         mockConstruction(
             ExoPlayer.Builder.class,
             (builder, context) -> {
+              renderers.add((FeedRenderersFactory) context.arguments().get(1));
               loadControls.add((LoadControl) context.arguments().get(4));
               ExoPlayer player = mock(ExoPlayer.class);
               when(player.getPlaybackState()).thenReturn(Player.STATE_IDLE);
@@ -89,10 +92,18 @@ public class FeedPlayerPoolTest {
     call("create", create());
   }
 
+  private static final Surface NEW_SURFACE = mock(Surface.class);
+
   private static FeedPlayerPool newPool(BinaryMessenger messenger) {
     TextureRegistry textures = mock(TextureRegistry.class);
     when(textures.createSurfaceProducer())
-        .thenAnswer(call -> mock(TextureRegistry.SurfaceProducer.class));
+        .thenAnswer(
+            call -> {
+              TextureRegistry.SurfaceProducer producer =
+                  mock(TextureRegistry.SurfaceProducer.class);
+              when(producer.getForcedNewSurface()).thenReturn(NEW_SURFACE);
+              return producer;
+            });
     return new FeedPlayerPool(
         RuntimeEnvironment.getApplication(), messenger, textures, url -> null);
   }
@@ -293,6 +304,40 @@ public class FeedPlayerPoolTest {
 
     listener(player).onPlaybackStateChanged(Player.STATE_READY);
     assertEquals(List.of("firstFrame 7", "ready 7"), events(messenger));
+    feed.dispose();
+  }
+
+  // It kept its player without a picture for up to a minute, and the videos after it.
+  @Test
+  public void aVideoWhoseDecoderHangsLoadsAgainOnANewSurface() {
+    BinaryMessenger messenger = mock(BinaryMessenger.class);
+    players.clear();
+    FeedPlayerPool feed = newPool(messenger);
+    feed.onMethodCall(new MethodCall("create", create()), mock(MethodChannel.Result.class));
+    Map<String, Object> load = load(1);
+    load.put("generation", 7);
+    feed.onMethodCall(new MethodCall("prepare", load), mock(MethodChannel.Result.class));
+    ExoPlayer player = players.get(1);
+    FeedRenderersFactory factory = renderers.get(renderers.size() - PLAYERS + 1);
+    assertTrue(factory.givesUpOnHungDecoder.getAsBoolean());
+    PlaybackException hung =
+        new PlaybackException(
+            "",
+            new PacedVideoFrames.HungDecoderException(),
+            PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK);
+
+    listener(player).onPlayerError(hung);
+
+    InOrder order = inOrder(player);
+    order.verify(player).prepare();
+    order.verify(player).setVideoSurface(NEW_SURFACE);
+    order.verify(player).prepare();
+    assertEquals(List.of(), events(messenger));
+
+    // Once: silent again, the decoder may only be slow.
+    assertFalse(factory.givesUpOnHungDecoder.getAsBoolean());
+    feed.onMethodCall(new MethodCall("prepare", load(1)), mock(MethodChannel.Result.class));
+    assertTrue(factory.givesUpOnHungDecoder.getAsBoolean());
     feed.dispose();
   }
 

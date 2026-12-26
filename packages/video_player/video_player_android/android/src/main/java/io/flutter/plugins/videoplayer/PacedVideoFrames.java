@@ -14,6 +14,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
 import androidx.annotation.RequiresApi;
+import androidx.media3.common.C;
 import androidx.media3.common.util.Clock;
 import androidx.media3.common.util.ThrowingRunnable;
 import androidx.media3.common.util.UnstableApi;
@@ -23,6 +24,7 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 /**
  * Hands each video frame to Flutter's texture so that it reaches the screen on the refresh Media3
@@ -55,7 +57,16 @@ final class PacedVideoFrames {
    * hand frames over paced. Call on the main thread.
    */
   static RenderersFactory renderersFactory(Context context) {
-    return new FeedRenderersFactory(context);
+    return new FeedRenderersFactory(context, /* givesUpOnHungDecoder= */ () -> false);
+  }
+
+  /** The decoder hangs: it needs a new one, on a new surface, as it still holds the old one. */
+  static final class HungDecoderException extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    HungDecoderException() {
+      super("The video decoder takes data and gives no frames");
+    }
   }
 
   /**
@@ -68,9 +79,32 @@ final class PacedVideoFrames {
   static final class PacedCodecAdapter implements MediaCodecAdapter {
     private static final long SAMPLE_PERIOD_NS = 500_000_000L;
 
+    /**
+     * A decoder that has no room for more of a video's data and gave no frame for this long since
+     * the last it took hangs. Samsung's Exynos decoder does after some flushes (3 to 7 of 800 videos
+     * flung through on a Galaxy S26): it takes six frames and is silent for 8 to 70 s, and flushes
+     * meanwhile can wait for it, so its player showed no video. A first frame otherwise comes 23 ms
+     * after the data, 111 ms at most (1,665 videos).
+     */
+    private static final long HUNG_MS = 500;
+
     private final MediaCodecAdapter codec;
     private final Choreographer choreographer;
     private final Clock clock;
+
+    /** Whether to throw {@link HungDecoderException} instead of waiting for a decoder that hangs. */
+    private final BooleanSupplier givesUpOnHungDecoder;
+
+    /** When the decoder last took data, since its last flush. */
+    private long lastInputAtMs = C.TIME_UNSET;
+
+    /** It gave a frame since its last flush. */
+    private boolean hasGivenFrame;
+
+    /** The decoder had no room for more data when last asked. */
+    private boolean isFull;
+
+    private boolean isHung;
 
     /** Frames waiting for their time: the buffer index and the release time. */
     private final ArrayDeque<long[]> pending = new ArrayDeque<>();
@@ -92,10 +126,15 @@ final class PacedVideoFrames {
                     frameData.getPreferredFrameTimeline().getExpectedPresentationTimeNanos()
                         - frameData.getFrameTimeNanos();
 
-    PacedCodecAdapter(MediaCodecAdapter codec, Choreographer choreographer, Clock clock) {
+    PacedCodecAdapter(
+        MediaCodecAdapter codec,
+        Choreographer choreographer,
+        Clock clock,
+        BooleanSupplier givesUpOnHungDecoder) {
       this.codec = codec;
       this.choreographer = choreographer;
       this.clock = clock;
+      this.givesUpOnHungDecoder = givesUpOnHungDecoder;
       sampleFrameLatency();
     }
 
@@ -161,7 +200,20 @@ final class PacedVideoFrames {
     @Override
     public void flush() {
       dropPending();
+      // Its flush would wait until it recovers.
+      isHung |= isSilent();
+      if (isHung) return;
       codec.flush();
+      lastInputAtMs = C.TIME_UNSET;
+      hasGivenFrame = false;
+    }
+
+    private boolean isSilent() {
+      return isFull
+          && !hasGivenFrame
+          && lastInputAtMs != C.TIME_UNSET
+          && clock.elapsedRealtime() - lastInputAtMs > HUNG_MS
+          && givesUpOnHungDecoder.getAsBoolean();
     }
 
     @Override
@@ -172,12 +224,21 @@ final class PacedVideoFrames {
 
     @Override
     public int dequeueInputBufferIndex() {
-      return codec.dequeueInputBufferIndex();
+      int index = codec.dequeueInputBufferIndex();
+      isFull = index == MediaCodec.INFO_TRY_AGAIN_LATER;
+      return index;
     }
 
     @Override
     public int dequeueOutputBufferIndex(@NonNull MediaCodec.BufferInfo bufferInfo) {
-      return codec.dequeueOutputBufferIndex(bufferInfo);
+      if (isHung) throw new HungDecoderException();
+      int index = codec.dequeueOutputBufferIndex(bufferInfo);
+      if (index >= 0) hasGivenFrame = true;
+      if (index == MediaCodec.INFO_TRY_AGAIN_LATER && isSilent()) {
+        isHung = true;
+        throw new HungDecoderException();
+      }
+      return index;
     }
 
     @NonNull
@@ -210,6 +271,7 @@ final class PacedVideoFrames {
 
     @Override
     public void queueInputBuffer(int index, int offset, int size, long presentationTimeUs, int flags) {
+      lastInputAtMs = clock.elapsedRealtime();
       codec.queueInputBuffer(index, offset, size, presentationTimeUs, flags);
     }
 

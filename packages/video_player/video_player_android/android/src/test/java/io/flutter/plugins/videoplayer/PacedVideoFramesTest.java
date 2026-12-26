@@ -1,5 +1,8 @@
 package io.flutter.plugins.videoplayer;
 
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.inOrder;
@@ -9,6 +12,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import android.media.MediaCodec;
 import android.view.Choreographer;
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter;
 import androidx.media3.test.utils.FakeClock;
@@ -39,7 +43,9 @@ public class PacedVideoFramesTest {
   public void setUp() {
     codec = mock(MediaCodecAdapter.class);
     choreographer = mock(Choreographer.class);
-    adapter = new PacedVideoFrames.PacedCodecAdapter(codec, choreographer, clock);
+    adapter =
+        new PacedVideoFrames.PacedCodecAdapter(
+            codec, choreographer, clock, /* givesUpOnHungDecoder= */ () -> true);
   }
 
   /** Runs the frame-latency sample the adapter asked for, as the main thread's next vsync would. */
@@ -141,5 +147,106 @@ public class PacedVideoFramesTest {
     advance(501);
     adapter.releaseOutputBuffer(2, clock.nanoTime());
     verify(choreographer, times(2)).postVsyncCallback(vsyncCallback.getValue());
+  }
+
+  /** The renderer asks for frames, then gives the decoder {@code count}: more than it has room for. */
+  private void fill(int count) {
+    when(codec.dequeueOutputBufferIndex(any())).thenReturn(MediaCodec.INFO_TRY_AGAIN_LATER);
+    for (int i = 0; i < count; i++) {
+      give(i);
+    }
+    when(codec.dequeueInputBufferIndex()).thenReturn(MediaCodec.INFO_TRY_AGAIN_LATER);
+    adapter.dequeueInputBufferIndex();
+  }
+
+  private void give(int frame) {
+    when(codec.dequeueInputBufferIndex()).thenReturn(frame);
+    adapter.queueInputBuffer(adapter.dequeueInputBufferIndex(), 0, 1000, frame * 33_000L, 0);
+  }
+
+  private int nextFrame() {
+    return adapter.dequeueOutputBufferIndex(new MediaCodec.BufferInfo());
+  }
+
+  @Test
+  public void aDecoderThatHangsIsGivenUp() {
+    fill(6);
+    advance(500);
+    assertEquals(MediaCodec.INFO_TRY_AGAIN_LATER, nextFrame());
+    advance(1);
+    assertThrows(PacedVideoFrames.HungDecoderException.class, this::nextFrame);
+
+    // Its flush could wait for it, up to a minute. Its release doesn't.
+    adapter.flush();
+    verify(codec, never()).flush();
+    adapter.release();
+    verify(codec).release();
+  }
+
+  @Test
+  public void aHungDecoderIsGivenUpByTheNextVideo() {
+    fill(6);
+    advance(501);
+
+    adapter.flush();
+
+    verify(codec, never()).flush();
+    assertThrows(PacedVideoFrames.HungDecoderException.class, this::nextFrame);
+  }
+
+  // On a slow network, the frames it needs for its first one are still to come.
+  @Test
+  public void aDecoderWithRoomForMoreDataIsWaitedFor() {
+    fill(6);
+    when(codec.dequeueInputBufferIndex()).thenReturn(6);
+    adapter.dequeueInputBufferIndex();
+    advance(5_000);
+
+    assertEquals(MediaCodec.INFO_TRY_AGAIN_LATER, nextFrame());
+    adapter.flush();
+    verify(codec).flush();
+  }
+
+  // The rest of its first frame's data comes late, all at once.
+  @Test
+  public void aDecoderThatJustTookDataIsWaitedFor() {
+    fill(2);
+    advance(5_000);
+    fill(4);
+    assertEquals(MediaCodec.INFO_TRY_AGAIN_LATER, nextFrame());
+    advance(500);
+    assertEquals(MediaCodec.INFO_TRY_AGAIN_LATER, nextFrame());
+    advance(1);
+    assertThrows(PacedVideoFrames.HungDecoderException.class, this::nextFrame);
+  }
+
+  // Paused on its first frame, a video ahead fills its decoder and leaves it so.
+  @Test
+  public void aFullDecoderThatGaveAFrameIsWaitedFor() {
+    fill(6);
+    when(codec.dequeueOutputBufferIndex(any())).thenReturn(3, MediaCodec.INFO_TRY_AGAIN_LATER);
+    assertEquals(3, nextFrame());
+    advance(5_000);
+    assertEquals(MediaCodec.INFO_TRY_AGAIN_LATER, nextFrame());
+
+    // The next video's data starts the wait anew.
+    adapter.flush();
+    advance(5_000);
+    fill(6);
+    assertEquals(MediaCodec.INFO_TRY_AGAIN_LATER, nextFrame());
+    advance(501);
+    assertThrows(PacedVideoFrames.HungDecoderException.class, this::nextFrame);
+  }
+
+  // As a per-video player does, and a video that got its new decoder.
+  @Test
+  public void aHungDecoderIsWaitedForIfNotToBeGivenUp() {
+    adapter =
+        new PacedVideoFrames.PacedCodecAdapter(
+            codec, choreographer, clock, /* givesUpOnHungDecoder= */ () -> false);
+    fill(6);
+    advance(5_000);
+
+    assertEquals(MediaCodec.INFO_TRY_AGAIN_LATER, nextFrame());
   }
 }

@@ -114,6 +114,12 @@ final class PooledPlayer
   /** Stopped in the background with a video the feed counts as loaded. Main thread. */
   private boolean isStoppedInBackground;
 
+  /**
+   * The video got a new decoder as its first one hung. Once per video: one that is silent again may
+   * only be slow, and is waited for.
+   */
+  private volatile boolean hasReplacedDecoder;
+
   /** Stops the preload that went on for this player's video, if one did. Main thread. */
   @Nullable private Runnable stopPreload;
 
@@ -152,7 +158,8 @@ final class PooledPlayer
     player =
         new ExoPlayer.Builder(
                 context,
-                PacedVideoFrames.renderersFactory(context),
+                new FeedRenderersFactory(
+                    context, /* givesUpOnHungDecoder= */ () -> !hasReplacedDecoder),
                 mediaSources,
                 new DefaultTrackSelector(context, trackSelections),
                 loadControl,
@@ -195,6 +202,7 @@ final class PooledPlayer
     this.mixWithOthers = mixWithOthers;
     isParked = false;
     isStoppedInBackground = false;
+    hasReplacedDecoder = false;
     isReady = false;
     isStalled = false;
     hasFirstFrame = false;
@@ -499,6 +507,14 @@ final class PooledPlayer
 
   @Override
   public void onPlayerError(@NonNull PlaybackException error) {
+    if (error.getCause() instanceof PacedVideoFrames.HungDecoderException) {
+      if (Vpm.isEnabled()) Vpm.log("decoder hung id=" + fileName + " pool=" + id);
+      hasReplacedDecoder = true;
+      // Loads the video again on a new decoder and a new surface: the hung one holds the old one.
+      player.setVideoSurface(surfaceProducer.getForcedNewSurface());
+      player.prepare();
+      return;
+    }
     if (Vpm.isEnabled()) {
       Vpm.log(
           "error code=" + error.errorCode + " msg=" + error.getMessage() + " id=" + fileName + " pool=" + id);

@@ -12,6 +12,7 @@ import android.os.Looper;
 import android.view.Choreographer;
 import androidx.annotation.NonNull;
 import androidx.annotation.OptIn;
+import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.ColorInfo;
 import androidx.media3.common.Flags;
 import androidx.media3.common.Format;
@@ -33,6 +34,7 @@ import androidx.media3.exoplayer.metadata.MetadataOutput;
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer;
 import androidx.media3.exoplayer.video.VideoRendererEventListener;
 import java.util.ArrayList;
+import java.util.function.BooleanSupplier;
 
 /**
  * Media3's renderers, built for the feed:
@@ -62,9 +64,16 @@ final class FeedRenderersFactory extends DefaultRenderersFactory {
     Flags.enableFlag(Flags.FLAG_VIDEO_RENDERER_DURATION_TO_PROGRESS);
   }
 
-  /** Main thread: the pacing samples the main thread's choreographer. */
-  FeedRenderersFactory(@NonNull Context context) {
+  @VisibleForTesting final BooleanSupplier givesUpOnHungDecoder;
+
+  /**
+   * Main thread: the pacing samples the main thread's choreographer. While {@code
+   * givesUpOnHungDecoder}, asked on the playback thread, a player whose decoder hangs fails with a
+   * {@link PacedVideoFrames.HungDecoderException} (from Android 13).
+   */
+  FeedRenderersFactory(@NonNull Context context, @NonNull BooleanSupplier givesUpOnHungDecoder) {
     super(context);
+    this.givesUpOnHungDecoder = givesUpOnHungDecoder;
   }
 
   @NonNull
@@ -78,7 +87,8 @@ final class FeedRenderersFactory extends DefaultRenderersFactory {
     return configuration -> {
       MediaCodecAdapter codec = codecs.createAdapter(configuration);
       return MimeTypes.isVideo(configuration.format.sampleMimeType)
-          ? new PacedVideoFrames.PacedCodecAdapter(codec, choreographer, Clock.DEFAULT)
+          ? new PacedVideoFrames.PacedCodecAdapter(
+              codec, choreographer, Clock.DEFAULT, givesUpOnHungDecoder)
           : codec;
     };
   }
