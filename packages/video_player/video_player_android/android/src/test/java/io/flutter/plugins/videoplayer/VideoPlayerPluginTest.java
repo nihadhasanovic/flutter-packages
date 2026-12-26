@@ -22,7 +22,6 @@ import io.flutter.plugins.videoplayer.texture.TextureVideoPlayer;
 import io.flutter.view.TextureRegistry;
 import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.exoplayer.offline.Downloader;
-import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.HashMap;
@@ -352,7 +351,7 @@ public class VideoPlayerPluginTest {
 
   @Test
   public void makesTheBandwidthMeterAsTheAppsActivityAttaches() throws Exception {
-    Field meter = DefaultBandwidthMeter.class.getDeclaredField("singletonInstance");
+    Field meter = SharedBandwidthMeter.class.getDeclaredField("meter");
     meter.setAccessible(true);
     meter.set(null, null);
     Context context = RuntimeEnvironment.getApplication();

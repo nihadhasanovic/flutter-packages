@@ -15,7 +15,6 @@ import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.Player;
 import androidx.media3.exoplayer.ExoPlayer;
-import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -244,7 +243,7 @@ final class NetworkPriority {
     final Context context = ApplicationContextHolder.get();
     final boolean fast =
         context != null
-            && DefaultBandwidthMeter.getSingletonInstance(context).getBitrateEstimate()
+            && SharedBandwidthMeter.get(context).getBitrateEstimate()
                 >= FAST_NETWORK_BPS;
     for (ExoPlayer player : players) {
       if (left.contains(player)) {

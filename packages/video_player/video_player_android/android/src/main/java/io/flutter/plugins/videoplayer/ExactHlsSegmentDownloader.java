@@ -284,11 +284,11 @@ final class ExactHlsSegmentDownloader implements Downloader {
    */
   static long bitrateEstimate(@NonNull Context context) {
     if (NetworkTypeObserver.getInstance(context).getNetworkType() != C.NETWORK_TYPE_UNKNOWN) {
-      return DefaultBandwidthMeter.getSingletonInstance(context).getBitrateEstimate();
+      return SharedBandwidthMeter.get(context).getBitrateEstimate();
     }
     ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
     boolean isMetered = connectivity == null || connectivity.isActiveNetworkMetered();
-    DefaultBandwidthMeter meter = new DefaultBandwidthMeter.Builder(context).build();
+    DefaultBandwidthMeter meter = SharedBandwidthMeter.builder(context).build();
     meter.setNetworkTypeOverride(isMetered ? C.NETWORK_TYPE_4G : C.NETWORK_TYPE_WIFI);
     return meter.getBitrateEstimate();
   }

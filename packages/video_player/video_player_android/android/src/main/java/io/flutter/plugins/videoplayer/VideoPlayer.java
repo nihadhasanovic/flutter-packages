@@ -42,7 +42,6 @@ import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.LoadControl;
 import androidx.media3.exoplayer.analytics.DefaultAnalyticsCollector;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
-import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 import androidx.media3.extractor.DefaultExtractorsFactory;
 
 import java.util.Map;
@@ -144,7 +143,7 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
             mediaSourceFactory,
             trackSelector,
             loadControl,
-            DefaultBandwidthMeter.getSingletonInstance(context),
+            SharedBandwidthMeter.get(context),
             new DefaultAnalyticsCollector(Clock.DEFAULT)
     )
         // Only the OS's media metrics read these reports, and building them for every player

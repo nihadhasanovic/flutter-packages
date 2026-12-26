@@ -65,7 +65,7 @@ final class LaunchDownload {
     Video started = null;
     try {
       // It learns the type of network once the main thread is free, for the players' first pick.
-      DefaultBandwidthMeter meter = DefaultBandwidthMeter.getSingletonInstance(context);
+      DefaultBandwidthMeter meter = SharedBandwidthMeter.get(context);
       LaunchPreload saved =
           LaunchPreload.read(
               new File(context.getFilesDir(), LaunchPreload.FILE_NAME), System.currentTimeMillis());

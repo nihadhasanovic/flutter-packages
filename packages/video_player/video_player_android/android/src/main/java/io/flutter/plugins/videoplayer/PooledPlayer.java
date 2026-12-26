@@ -32,7 +32,6 @@ import androidx.media3.exoplayer.hls.HlsMediaSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
-import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener;
 import androidx.media3.extractor.DefaultExtractorsFactory;
 import io.flutter.view.TextureRegistry;
@@ -157,7 +156,7 @@ final class PooledPlayer
                 mediaSources,
                 new DefaultTrackSelector(context, trackSelections),
                 loadControl,
-                DefaultBandwidthMeter.getSingletonInstance(context),
+                SharedBandwidthMeter.get(context),
                 new DefaultAnalyticsCollector(Clock.DEFAULT))
             .setUsePlatformDiagnostics(false)
             .build();

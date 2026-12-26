@@ -17,7 +17,6 @@ import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
-import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 import androidx.media3.datasource.cache.CacheDataSink;
 import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.datasource.cache.SimpleCache;
@@ -448,7 +447,7 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
     // next preload pick follows the network sooner (on a slow network most downloads are
     // preloads, and without them the estimate stays at its optimistic initial value longer).
     httpDataSourceFactory.setTransferListener(
-        DefaultBandwidthMeter.getSingletonInstance(flutterState.applicationContext));
+        SharedBandwidthMeter.get(flutterState.applicationContext));
 
     if (segmentCount == 0) {
       // Playlists only, into memory (PlaylistMemory), on their own thread: a run of them never
