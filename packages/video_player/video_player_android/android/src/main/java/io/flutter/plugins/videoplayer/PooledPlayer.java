@@ -21,12 +21,16 @@ import androidx.media3.common.Player;
 import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.Clock;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.common.util.Util;
+import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.LoadControl;
 import androidx.media3.exoplayer.analytics.DefaultAnalyticsCollector;
+import androidx.media3.exoplayer.hls.HlsMediaSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener;
@@ -215,12 +219,17 @@ final class PooledPlayer
             : null;
     trackSelections.setVideo(url, cache, bufferOptions);
     heldLoads.nextVideo();
-    mediaSources.setDataSourceFactory(
+    DataSource.Factory dataSources =
         heldLoads.wrap(
             cache != null ? cache : CountingDataSource.wrap(new DefaultDataSource.Factory(context)),
-            url));
+            url);
+    MediaSource.Factory sources =
+        Util.inferContentType(uri) == C.CONTENT_TYPE_HLS
+            ? new HlsMediaSource.Factory(dataSources)
+                .setPlaylistParserFactory(new PlayedVariantFirst(context, cache, url))
+            : mediaSources.setDataSourceFactory(dataSources);
     // No stop() in between: a player that goes straight to its next video keeps its decoder.
-    player.setMediaSource(mediaSources.createMediaSource(MediaItem.fromUri(uri)));
+    player.setMediaSource(sources.createMediaSource(MediaItem.fromUri(uri)));
     player.prepare();
     // After setMediaSource: a read of the video before, woken here, ends once the player let it go.
     heldLoads.setHeld(false);

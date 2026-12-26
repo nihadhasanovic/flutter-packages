@@ -113,6 +113,7 @@ final class ExactHlsSegmentDownloader implements Downloader {
     List<DataSpec> dataSpecs = new ArrayList<>();
     dataSpecs.add(getCompressibleDataSpec(playlistUri));
 
+    List<DataSpec> otherPlaylists = new ArrayList<>();
     HlsMediaPlaylist mediaPlaylist;
     if (playlist instanceof HlsMultivariantPlaylist) {
       // Cache the variant ABR is most likely to pick at playback time: the highest-bitrate
@@ -138,12 +139,12 @@ final class ExactHlsSegmentDownloader implements Downloader {
                 + " segs=" + segmentCount);
       }
       dataSpecs.add(getCompressibleDataSpec(mediaPlaylistUri));
-      // The player loads the first-listed variant's playlist before it can prepare, and ABR may
-      // pick yet another variant: cache them all, or a start with its segments on disk still
-      // waits for the network.
-      dataSpecs.addAll(
+      // ABR may pick another variant at playback time: cache them all, or a start with its
+      // segments on disk still waits for the network. Last, as the player loads the chosen one's
+      // first (PlayedVariantFirst).
+      otherPlaylists =
           otherMediaPlaylistSpecs(
-              ((HlsMultivariantPlaylist) playlist).mediaPlaylistUrls, mediaPlaylistUri));
+              ((HlsMultivariantPlaylist) playlist).mediaPlaylistUrls, mediaPlaylistUri);
       mediaPlaylist =
           (HlsMediaPlaylist)
               ParsingLoadable.load(
@@ -170,6 +171,7 @@ final class ExactHlsSegmentDownloader implements Downloader {
       }
       addSegmentDataSpec(mediaPlaylist.baseUri, segment, seenEncryptionKeyUris, dataSpecs);
     }
+    dataSpecs.addAll(otherPlaylists);
 
     // Pauses between reads while the video on screen is short of buffer (see NetworkPriority).
     // Holding off reading also holds off the download, as the socket's receive window fills.
