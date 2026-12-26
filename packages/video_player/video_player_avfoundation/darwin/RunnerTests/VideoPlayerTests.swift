@@ -871,6 +871,29 @@ private let hlsAudioTestURI =
     #expect(cacheManager.estimatedBitsPerSecond == 4_000_000)
   }
 
+  #if os(iOS)
+    @Test func theNextLaunchStartsWithTheEstimate() async throws {
+      let key = "FVPVideoPlayerSavedThroughputEstimate"
+      let cacheManager = VideoPlayerCacheManager()
+      try await measureTwoDownloadsSideBySide()
+      NotificationCenter.default.post(
+        name: UIApplication.didEnterBackgroundNotification, object: nil)
+
+      let saved = try #require(UserDefaults.standard.array(forKey: key))
+      let rawKind = try #require(saved[1] as? Int)
+      let kind = try #require(FVPNetworkKind(rawValue: rawKind))
+      #expect(VideoPlayerCacheManager.savedEstimate(for: kind) == 4_000_000)
+      let other: FVPNetworkKind = kind == .expensive ? .unconstrained : .expensive
+      #expect(VideoPlayerCacheManager.savedEstimate(for: other) == 0)
+      #expect(cacheManager.estimatedBitsPerSecond == 4_000_000)
+
+      UserDefaults.standard.set(
+        [4_000_000, kind.rawValue, Date(timeIntervalSinceNow: -31 * 60)], forKey: key)
+      #expect(VideoPlayerCacheManager.savedEstimate(for: kind) == 0)
+      UserDefaults.standard.removeObject(forKey: key)
+    }
+  #endif
+
   // MARK: - Audio Track Tests
 
   // Tests getAudioTracks with a regular MP4 video file using real AVFoundation.

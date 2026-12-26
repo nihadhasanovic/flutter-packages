@@ -13,6 +13,9 @@
 @import QuartzCore;
 #import <os/lock.h>
 #import <stdatomic.h>
+#if TARGET_OS_IOS
+#import <UIKit/UIKit.h>
+#endif
 
 #import <SJMediaCacheServer/MCSAssetManager.h>
 #import <SJMediaCacheServer/MCSCacheManager.h>
@@ -70,6 +73,11 @@ static NSString *const FVPReceivedBytesAtStartKey = @"FVPReceivedBytesAtStart";
 /// room for estimate errors and for prefetches running in parallel.
 static double const FVPBandwidthFraction = 0.6;
 
+/// The estimate the app went to the background with, for the first videos of the next launch: until
+/// something is measured they load the highest variant, on a slow connection for 10 s and more.
+static NSString *const FVPSavedEstimateKey = @"FVPVideoPlayerSavedThroughputEstimate";
+static NSTimeInterval const FVPSavedEstimateMaxAge = 30 * 60;
+
 /// Cached assets not read for this long are evicted.
 static NSTimeInterval const FVPCacheMaxDiskAge = 7 * 24 * 60 * 60;
 
@@ -102,6 +110,8 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
   atomic_llong _receivedBytes;
   /// Guarded by _networkLock.
   FVPNetworkKind _networkKind;
+  /// Whether the kind of network was not known yet since the app started. Guarded by _networkLock.
+  BOOL _isFirstNetwork;
   nw_path_monitor_t _pathMonitor;
   /// Whether SJMediaCacheServer's local server listens. Set on cacheServerStartQueue.
   atomic_bool _cacheServerRunning;
@@ -114,10 +124,17 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
   if (self) {
     _networkLock = OS_UNFAIR_LOCK_INIT;
     _networkKind = FVPNetworkKindUnknown;
+    _isFirstNetwork = YES;
     _videoPlayerOptions = [[FVPVideoPlayerOptions alloc] init];
     _prefetchTasksByURL = [NSMutableDictionary dictionary];
 
     [self startNetworkMonitoring];
+#if TARGET_OS_IOS
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(saveEstimate)
+                                                 name:UIApplicationDidEnterBackgroundNotification
+                                               object:nil];
+#endif
     // The first use of SJMediaCacheServer opens its database and counts its rows, which ran on the
     // main thread at plugin registration, during launch.
     dispatch_async(FVPVideoPlayerCacheManager.cacheServerStartQueue, ^{
@@ -341,6 +358,26 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
   os_unfair_lock_unlock(&_networkLock);
 }
 
+- (void)saveEstimate {
+  double estimate = 0;
+  FVPNetworkKind kind = FVPNetworkKindUnknown;
+  [self readEstimate:&estimate kind:&kind];
+  if (estimate > 0) {
+    [NSUserDefaults.standardUserDefaults setObject:@[ @(estimate), @(kind), NSDate.date ]
+                                            forKey:FVPSavedEstimateKey];
+  }
+}
+
+/// The estimate of the last session if it is recent and of a network of the same kind, else 0.
++ (double)savedEstimateForNetworkKind:(FVPNetworkKind)kind {
+  NSArray *saved = [NSUserDefaults.standardUserDefaults arrayForKey:FVPSavedEstimateKey];
+  if (saved.count != 3 || [saved[1] integerValue] != kind) {
+    return 0;
+  }
+  NSTimeInterval age = -[(NSDate *)saved[2] timeIntervalSinceNow];
+  return age >= 0 && age < FVPSavedEstimateMaxAge ? [saved[0] doubleValue] : 0;
+}
+
 - (void)startNetworkMonitoring {
   _pathMonitor = nw_path_monitor_create();
   nw_path_monitor_set_queue(_pathMonitor, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
@@ -365,7 +402,11 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
     strongSelf->_networkKind = kind;
     // Throughput measured on the previous network says nothing about the new one.
     if (changed) {
-      strongSelf->_estimatedBitsPerSecond = 0;
+      strongSelf->_estimatedBitsPerSecond =
+          strongSelf->_isFirstNetwork
+              ? [FVPVideoPlayerCacheManager savedEstimateForNetworkKind:kind]
+              : 0;
+      strongSelf->_isFirstNetwork = NO;
     }
     os_unfair_lock_unlock(&strongSelf->_networkLock);
     // Cellular paths report updates every few seconds without a change of kind.
