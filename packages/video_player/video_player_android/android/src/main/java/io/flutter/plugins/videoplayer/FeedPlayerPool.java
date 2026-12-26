@@ -218,6 +218,13 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
         bufferOptions((Map<String, Object>) load.get("buffer")),
         Boolean.TRUE.equals(load.get("mixWithOthers")),
         takePreload.apply(url));
+    setVolume(player, load);
+  }
+
+  /** With the load: a muted video whose volume came later decoded its sound meanwhile. */
+  private static void setVolume(@NonNull PooledPlayer player, @NonNull Map<String, Object> load) {
+    Number volume = (Number) load.get("volume");
+    if (volume != null) player.setVolume(volume.doubleValue());
   }
 
   private static long generation(@NonNull Map<String, Object> load) {
