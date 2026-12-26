@@ -25,7 +25,6 @@ import androidx.media3.exoplayer.offline.Downloader;
 
 import org.jetbrains.annotations.NotNull;
 
-import java.io.File;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -127,22 +126,41 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
             new PlatformVideoViewFactory(videoPlayers::get));
   }
 
-  /** Whether {@link #preloadAtLaunch} ran for this engine. */
-  private boolean launchPreloadStarted;
+  /** The download {@link #warmUp} began, until the activity's engine takes it. Main thread. */
+  @Nullable
+  @OptIn(markerClass = UnstableApi.class)
+  private static LaunchDownload launchDownload;
+
+  /** Whether this engine took the launch's download. */
+  private boolean launchDownloadTaken;
 
   /**
-   * The app's screen starts: its saved video downloads now ({@link #preloadAtLaunch}), in the
-   * activity's {@code onCreate}, before Dart runs. Not on the engine's attach: engines started in
-   * the background (a push message, a home screen widget, a scheduled task) attach every plugin
-   * too, and must not download a video nobody opened.
+   * Begins the download of the app's saved video ({@link LaunchDownload}). Called first thing in
+   * the activity's {@code onCreate}, it has a head start on the engine, which takes ~150 ms of the
+   * main thread to attach this plugin. Optional: the download otherwise begins at that attach.
    */
+  @OptIn(markerClass = UnstableApi.class)
+  public static void warmUp(@NonNull Context context) {
+    launchDownload = LaunchDownload.start(context.getApplicationContext());
+  }
+
+  /**
+   * The app's screen starts: its saved video downloads, before Dart runs. Not on the engine's
+   * attach: engines started in the background (a push message, a home screen widget, a scheduled
+   * task) attach every plugin too, and must not download a video nobody opened.
+   */
+  @OptIn(markerClass = UnstableApi.class)
   @Override
   public void onAttachedToActivity(@NonNull ActivityPluginBinding binding) {
-    if (launchPreloadStarted) {
+    if (launchDownloadTaken) {
       return;
     }
-    launchPreloadStarted = true;
-    preloadAtLaunch(binding.getActivity().getApplicationContext());
+    launchDownloadTaken = true;
+    if (launchDownload == null) {
+      warmUp(binding.getActivity());
+    }
+    launchDownload.video.thenAccept(this::takeOver);
+    launchDownload = null;
   }
 
   @Override
@@ -482,7 +500,7 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
             // Data Saver asks apps to use as little data as they can: only the players around the
             // video on screen load, not the videos further out. Playlists (segmentCount 0) are a
             // few KB each. Checked here: its two system calls took up to 10 ms on the main thread.
-            if (!isDataSaverOn()) {
+            if (!isDataSaverOn(flutterState.applicationContext)) {
               downloader.download(null);
             }
           } catch (InterruptedException e) {
@@ -511,66 +529,35 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
   }
 
   /**
-   * Downloads the video the app saved for its first screen ({@link LaunchPreload}) as {@link
-   * #preloadIntoCache} would, with one segment. Registered as Dart's preloads are, so Dart can
-   * cancel it, a later preload of the same video replaces it, and the video's player takes it over
-   * ({@link #handOffPreload}).
+   * Takes over the launch's download, one segment as {@link #preloadIntoCache} would. Registered as
+   * Dart's preloads are, so Dart can cancel it, a later preload of the same video replaces it, and
+   * the video's player goes on with it ({@link #handOffPreload}): the first pooled player loads the
+   * video beside it, before Dart asks for it ({@link FeedPlayerPool#loadAtLaunch}). It does so once
+   * the playlists are in the cache: a player that waited for the download to write one did not know
+   * where it ends and asked the network for it again (~95 ms at a cold launch).
    */
+  @VisibleForTesting
   @OptIn(markerClass = UnstableApi.class)
-  private void preloadAtLaunch(@NonNull Context context) {
-    preloadExecutor.execute(
-        () -> {
-          LaunchPreload saved =
-              LaunchPreload.read(
-                  new File(context.getFilesDir(), LaunchPreload.FILE_NAME),
-                  System.currentTimeMillis());
-          if (saved == null) {
-            return;
-          }
-          ExactHlsSegmentDownloader downloader = null;
-          try {
-            if (isDataSaverOn()) {
-              return;
-            }
-            DefaultHttpDataSource.Factory httpDataSourceFactory =
-                new DefaultHttpDataSource.Factory();
-            httpDataSourceFactory.setUserAgent("ExoPlayer");
-            httpDataSourceFactory.setAllowCrossProtocolRedirects(true);
-            httpDataSourceFactory.setTransferListener(
-                DefaultBandwidthMeter.getSingletonInstance(context));
-            SimpleCache simpleCache =
-                SimpleCacheSingleton.getInstance(
-                        context, saved.maxCacheBytes, saved.cacheDirectory)
-                    .simpleCache;
-            downloader =
-                new ExactHlsSegmentDownloader(
-                    context,
-                    prefetchCacheDataSourceFactory(
-                        simpleCache, CountingDataSource.wrap(httpDataSourceFactory)),
-                    saved.uri,
-                    1);
-            // Dart asked for this video already: its own preload goes on.
-            if (preloadDownloadersByUri.putIfAbsent(saved.uri, downloader) != null) {
-              return;
-            }
-            downloader.download(null);
-          } catch (Exception e) {
-            // Best effort: the player downloads what is missing. A cancel lands here too.
-            if (downloader == null || !downloader.isCanceled()) {
-              Log.e(TAG, "launch preload failed", e);
-            }
-          } finally {
-            if (downloader != null) {
-              preloadDownloadersByUri.remove(saved.uri, downloader);
-            }
-          }
-        });
+  void takeOver(@NonNull LaunchDownload.Video launch) {
+    if (preloadDownloadersByUri.putIfAbsent(launch.uri, launch.downloader) != null) {
+      // Dart asked for this video already: its own preload goes on.
+      launch.downloader.cancel();
+      return;
+    }
+    launch.ended.thenRun(() -> preloadDownloadersByUri.remove(launch.uri, launch.downloader));
+    Map<String, Object> poolSetup = launch.poolSetup;
+    if (poolSetup == null) return;
+    launch.playlistsCached.thenRun(
+        () ->
+            mainThreadHandler.post(
+                () -> {
+                  if (feedPlayerPool != null) feedPlayerPool.loadAtLaunch(launch.uri, poolSetup);
+                }));
   }
 
   /** Whether Android's Data Saver applies to this app now: it is on, and the network is metered. */
-  private boolean isDataSaverOn() {
-    ConnectivityManager connectivity =
-        flutterState.applicationContext.getSystemService(ConnectivityManager.class);
+  static boolean isDataSaverOn(@NonNull Context context) {
+    ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
     return connectivity != null
         && connectivity.isActiveNetworkMetered()
         && connectivity.getRestrictBackgroundStatus()

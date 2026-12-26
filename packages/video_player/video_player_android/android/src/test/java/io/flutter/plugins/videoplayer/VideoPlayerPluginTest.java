@@ -22,6 +22,7 @@ import io.flutter.plugins.videoplayer.texture.TextureVideoPlayer;
 import io.flutter.view.TextureRegistry;
 import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.exoplayer.offline.Downloader;
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.HashMap;
@@ -32,6 +33,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.Mock;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.MockitoAnnotations;
 import org.robolectric.RobolectricTestRunner;
@@ -269,6 +271,63 @@ public class VideoPlayerPluginTest {
     verify(context, after(300).times(1)).getFilesDir();
   }
 
+  @Test
+  public void aLaunchDownloadBegunByTheActivity_isTakenByItsEngine() {
+    Context context = mock(Context.class);
+    when(context.getApplicationContext()).thenReturn(context);
+    Activity activity = mock(Activity.class);
+    when(activity.getApplicationContext()).thenReturn(context);
+
+    VideoPlayerPlugin.warmUp(activity);
+    verify(context, timeout(2000)).getFilesDir();
+
+    ActivityPluginBinding screen = mock(ActivityPluginBinding.class);
+    when(screen.getActivity()).thenReturn(activity);
+    VideoPlayerPlugin enginePlugin = new VideoPlayerPlugin();
+    enginePlugin.onAttachedToEngine(engineBinding(context));
+    enginePlugin.onAttachedToActivity(screen);
+
+    verify(context, after(300).times(1)).getFilesDir();
+  }
+
+  @Test
+  public void theLaunchVideosPlayer_waitsForItsPlaylistsInTheCache() {
+    try (MockedConstruction<FeedPlayerPool> pools = mockConstruction(FeedPlayerPool.class)) {
+      VideoPlayerPlugin enginePlugin = new VideoPlayerPlugin();
+      enginePlugin.onAttachedToEngine(engineBinding(RuntimeEnvironment.getApplication()));
+      Map<String, Object> poolSetup = new HashMap<>();
+      LaunchDownload.Video launch =
+          new LaunchDownload.Video(
+              "https://example.com/launch.m3u8", mock(ExactHlsSegmentDownloader.class), poolSetup);
+
+      enginePlugin.takeOver(launch);
+      shadowOf(Looper.getMainLooper()).idle();
+      verify(pools.constructed().get(0), never()).loadAtLaunch(any(), any());
+
+      launch.playlistsCached.complete(null);
+      shadowOf(Looper.getMainLooper()).idle();
+      verify(pools.constructed().get(0)).loadAtLaunch(launch.uri, poolSetup);
+    }
+  }
+
+  @Test
+  public void theLaunchDownload_isHandedToThePlayerWhileItRuns() {
+    VideoPlayerPlugin enginePlugin = new VideoPlayerPlugin();
+    ExactHlsSegmentDownloader downloader = mock(ExactHlsSegmentDownloader.class);
+    when(downloader.isStarted()).thenReturn(true);
+    LaunchDownload.Video launch =
+        new LaunchDownload.Video("https://example.com/launch.m3u8", downloader, null);
+
+    enginePlugin.takeOver(launch);
+    assertNotNull(enginePlugin.handOffPreload(launch.uri));
+    verify(downloader).handOff();
+
+    LaunchDownload.Video over = new LaunchDownload.Video(launch.uri, downloader, null);
+    over.ended.complete(null);
+    enginePlugin.takeOver(over);
+    assertNull(enginePlugin.handOffPreload(launch.uri));
+  }
+
   private FlutterPlugin.FlutterPluginBinding engineBinding(Context context) {
     FlutterPlugin.FlutterPluginBinding engine = mock(FlutterPlugin.FlutterPluginBinding.class);
     when(engine.getApplicationContext()).thenReturn(context);
@@ -289,5 +348,24 @@ public class VideoPlayerPluginTest {
     taskPlugin.onDetachedFromEngine(task);
 
     assertNotNull(ApplicationContextHolder.get());
+  }
+
+  @Test
+  public void makesTheBandwidthMeterAsTheAppsActivityAttaches() throws Exception {
+    Field meter = DefaultBandwidthMeter.class.getDeclaredField("singletonInstance");
+    meter.setAccessible(true);
+    meter.set(null, null);
+    Context context = RuntimeEnvironment.getApplication();
+    VideoPlayerPlugin enginePlugin = new VideoPlayerPlugin();
+    enginePlugin.onAttachedToEngine(engineBinding(context));
+    Activity activity = mock(Activity.class);
+    when(activity.getApplicationContext()).thenReturn(context);
+    ActivityPluginBinding screen = mock(ActivityPluginBinding.class);
+    when(screen.getActivity()).thenReturn(activity);
+
+    enginePlugin.onAttachedToActivity(screen);
+
+    for (int i = 0; i < 200 && meter.get(null) == null; i++) Thread.sleep(10);
+    assertNotNull(meter.get(null));
   }
 }

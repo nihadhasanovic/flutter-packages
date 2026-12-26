@@ -167,4 +167,301 @@ public class FeedPlayerPoolTest {
     order.verify(players.get(1)).prepare();
     order.verify(players.get(1)).setVolume(0f);
   }
+
+  // --- The video the app saved for its first screen, loaded before Dart asks for it. ---
+
+  private static final String LAUNCH_URL = "https://example.com/launch.m3u8";
+
+  /** A create call that brings {@code url}, as Dart's first video of a launch does. */
+  private static Map<String, Object> createWith(String url, long generation) {
+    Map<String, Object> load = new HashMap<>();
+    load.put("url", url);
+    load.put("generation", generation);
+    load.put("buffer", buffer());
+    load.put("mixWithOthers", true);
+    load.put("volume", 1.0);
+    Map<String, Object> create = create();
+    create.put("prepare", load);
+    return create;
+  }
+
+  /** The prepare Dart sends once that call has answered. */
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> loadOf(Map<String, Object> create) {
+    Map<String, Object> load = new HashMap<>((Map<String, Object>) create.get("prepare"));
+    load.put("player", 0);
+    return load;
+  }
+
+  /** The setup a launch before this one saved with its create call. */
+  private Map<String, Object> savedSetup() throws InterruptedException {
+    FeedPlayerPool before = newPool(mock(BinaryMessenger.class));
+    before.onMethodCall(
+        new MethodCall("create", createWith("https://example.com/before.m3u8", 0)),
+        mock(MethodChannel.Result.class));
+    before.dispose();
+    players.clear();
+    Map<String, Object> setup = null;
+    for (int i = 0; i < 200 && setup == null; i++) {
+      Thread.sleep(10);
+      setup = FeedPlayerPool.readSetup(RuntimeEnvironment.getApplication());
+    }
+    return setup;
+  }
+
+  /** The events a pool sent to Dart, as "type generation". */
+  private static List<String> events(BinaryMessenger messenger) {
+    ArgumentCaptor<ByteBuffer> messages = ArgumentCaptor.forClass(ByteBuffer.class);
+    verify(messenger, atLeast(0)).send(eq(FeedPlayerPool.CHANNEL), messages.capture(), any());
+    List<String> events = new ArrayList<>();
+    for (ByteBuffer message : messages.getAllValues()) {
+      message.rewind();
+      Map<String, Object> event =
+          StandardMethodCodec.INSTANCE.decodeMethodCall(message).arguments();
+      events.add(event.get("type") + " " + event.get("generation"));
+    }
+    return events;
+  }
+
+  private static Player.Listener listener(ExoPlayer player) {
+    ArgumentCaptor<Player.Listener> listener = ArgumentCaptor.forClass(Player.Listener.class);
+    verify(player).addListener(listener.capture());
+    return listener.getValue();
+  }
+
+  private void launchVideoIsReady() {
+    when(players.get(0).getVideoSize()).thenReturn(new VideoSize(720, 1280));
+    listener(players.get(0)).onPlaybackStateChanged(Player.STATE_READY);
+    moves(0);
+  }
+
+  @Test
+  public void theLaunchVideo_isTakenOverWithWhatDartMissed() throws InterruptedException {
+    Map<String, Object> setup = savedSetup();
+    BinaryMessenger messenger = mock(BinaryMessenger.class);
+    FeedPlayerPool launch = newPool(messenger);
+    MethodChannel.Result result = mock(MethodChannel.Result.class);
+
+    launch.loadAtLaunch(LAUNCH_URL, setup);
+    verify(players.get(0)).prepare();
+    verify(players.get(0)).setVolume(0f);
+    launchVideoIsReady();
+    assertEquals(List.of(), events(messenger));
+
+    Map<String, Object> create = createWith(LAUNCH_URL, 7);
+    launch.onMethodCall(new MethodCall("create", create), result);
+    assertEquals(PLAYERS, players.size());
+    // Dart does not know yet which player holds the video.
+    assertEquals(List.of(), events(messenger));
+
+    launch.onMethodCall(new MethodCall("prepare", loadOf(create)), result);
+
+    assertEquals(List.of("ready 7", "firstFrame 7"), events(messenger));
+    verify(players.get(0), times(1)).prepare();
+    verify(players.get(0)).setVolume(1f);
+
+    // What it tells from here on goes straight to Dart.
+    listener(players.get(0)).onPlaybackStateChanged(Player.STATE_ENDED);
+    assertEquals("completed 7", events(messenger).get(2));
+    launch.dispose();
+  }
+
+  @Test
+  public void anotherFirstVideo_loadsInTheLaunchVideosPlace() throws InterruptedException {
+    Map<String, Object> setup = savedSetup();
+    BinaryMessenger messenger = mock(BinaryMessenger.class);
+    FeedPlayerPool launch = newPool(messenger);
+    launch.loadAtLaunch(LAUNCH_URL, setup);
+    launchVideoIsReady();
+
+    Map<String, Object> create = createWith("https://example.com/other.m3u8", 0);
+    launch.onMethodCall(new MethodCall("create", create), mock(MethodChannel.Result.class));
+    launch.onMethodCall(new MethodCall("prepare", loadOf(create)), mock(MethodChannel.Result.class));
+
+    assertEquals(PLAYERS, players.size());
+    verify(players.get(0), times(2)).prepare();
+    assertEquals(List.of(), events(messenger));
+    launch.dispose();
+  }
+
+  @Test
+  public void aLaunchVideoThatFailed_loadsAgain() throws InterruptedException {
+    Map<String, Object> setup = savedSetup();
+    BinaryMessenger messenger = mock(BinaryMessenger.class);
+    FeedPlayerPool launch = newPool(messenger);
+    launch.loadAtLaunch(LAUNCH_URL, setup);
+    listener(players.get(0))
+        .onPlayerError(
+            new PlaybackException(
+                "no network", null, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED));
+
+    launch.onMethodCall(
+        new MethodCall("create", createWith(LAUNCH_URL, 0)), mock(MethodChannel.Result.class));
+
+    verify(players.get(0), times(2)).prepare();
+    assertEquals(List.of(), events(messenger));
+    launch.dispose();
+  }
+
+  @Test
+  public void newSettings_makeTheLaunchPlayerAgain() throws InterruptedException {
+    Map<String, Object> setup = savedSetup();
+    FeedPlayerPool launch = newPool(mock(BinaryMessenger.class));
+    launch.loadAtLaunch(LAUNCH_URL, setup);
+
+    Map<String, Object> create = createWith(LAUNCH_URL, 0);
+    create.put("maxFileBytes", 2L << 20);
+    launch.onMethodCall(new MethodCall("create", create), mock(MethodChannel.Result.class));
+
+    verify(players.get(0)).release();
+    assertEquals(1 + PLAYERS, players.size());
+    verify(players.get(1)).prepare();
+    launch.dispose();
+  }
+
+  // The options follow the segment length of each launch's first video.
+  @Test
+  public void otherBufferOptions_keepTheLaunchVideo() throws InterruptedException {
+    Map<String, Object> setup = savedSetup();
+    FeedPlayerPool launch = newPool(mock(BinaryMessenger.class));
+    launch.loadAtLaunch(LAUNCH_URL, setup);
+
+    Map<String, Object> create = createWith(LAUNCH_URL, 0);
+    Map<String, Object> longer = buffer();
+    longer.put("maxBufferMs", 3000);
+    create.put("buffer", longer);
+    launch.onMethodCall(new MethodCall("create", create), mock(MethodChannel.Result.class));
+
+    verify(players.get(0), never()).release();
+    verify(players.get(0), times(1)).prepare();
+    assertEquals(PLAYERS, players.size());
+    launch.dispose();
+  }
+
+  // Left while the app starts: the trim stops the launch video and frees its surface.
+  @Test
+  public void aLaunchVideoStoppedInTheBackground_loadsAgain() throws InterruptedException {
+    Map<String, Object> setup = savedSetup();
+    BinaryMessenger messenger = mock(BinaryMessenger.class);
+    FeedPlayerPool launch = newPool(messenger);
+    launch.loadAtLaunch(LAUNCH_URL, setup);
+    launchVideoIsReady();
+
+    launch.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND);
+    Map<String, Object> create = createWith(LAUNCH_URL, 7);
+    launch.onMethodCall(new MethodCall("create", create), mock(MethodChannel.Result.class));
+    launch.onMethodCall(new MethodCall("prepare", loadOf(create)), mock(MethodChannel.Result.class));
+
+    verify(players.get(0), times(2)).prepare();
+    assertEquals(PLAYERS, players.size());
+    assertEquals(List.of(), events(messenger));
+    launch.dispose();
+  }
+
+  /** What the pool answered Dart's "launch" call. */
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> launchOf(MethodChannel.Result result) {
+    ArgumentCaptor<Object> launch = ArgumentCaptor.forClass(Object.class);
+    verify(result).success(launch.capture());
+    return (Map<String, Object>) launch.getValue();
+  }
+
+  @Test
+  public void dartToldOfTheLaunchVideo_takesItWithoutACreateCall() throws InterruptedException {
+    Map<String, Object> setup = savedSetup();
+    BinaryMessenger messenger = mock(BinaryMessenger.class);
+    FeedPlayerPool launch = newPool(messenger);
+    MethodChannel.Result told = mock(MethodChannel.Result.class);
+    launch.onMethodCall(new MethodCall("launch", null), told);
+    verify(told, never()).success(any());
+
+    launch.loadAtLaunch(LAUNCH_URL, setup);
+
+    Map<String, Object> video = launchOf(told);
+    assertEquals(LAUNCH_URL, video.get("url"));
+    assertEquals(setup, video.get("setup"));
+    assertEquals(PLAYERS, ((List<?>) video.get("textures")).size());
+    assertEquals(PLAYERS, players.size());
+    launchVideoIsReady();
+    assertEquals(
+        List.of("ready " + Long.MAX_VALUE, "firstFrame " + Long.MAX_VALUE), events(messenger));
+
+    Map<String, Object> load = loadOf(createWith(LAUNCH_URL, 7));
+    launch.onMethodCall(new MethodCall("prepare", load), mock(MethodChannel.Result.class));
+
+    // Again with Dart's number: one that came as Dart took the video over was lost otherwise.
+    assertEquals(List.of("ready 7", "firstFrame 7"), events(messenger).subList(2, 4));
+    verify(players.get(0), times(1)).prepare();
+    verify(players.get(0)).setVolume(1f);
+    launch.dispose();
+  }
+
+  @Test
+  public void dartToldOfTheLaunchVideo_loadsAnotherInItsPlace() throws InterruptedException {
+    Map<String, Object> setup = savedSetup();
+    FeedPlayerPool launch = newPool(mock(BinaryMessenger.class));
+    launch.loadAtLaunch(LAUNCH_URL, setup);
+    launch.onMethodCall(new MethodCall("launch", null), mock(MethodChannel.Result.class));
+
+    Map<String, Object> load = loadOf(createWith("https://example.com/other.m3u8", 0));
+    launch.onMethodCall(new MethodCall("prepare", load), mock(MethodChannel.Result.class));
+
+    verify(players.get(0), times(2)).prepare();
+    launch.dispose();
+  }
+
+  @Test
+  public void aLaunchVideoDartWasToldOf_failsWhenStoppedInTheBackground()
+      throws InterruptedException {
+    Map<String, Object> setup = savedSetup();
+    BinaryMessenger messenger = mock(BinaryMessenger.class);
+    FeedPlayerPool launch = newPool(messenger);
+    launch.loadAtLaunch(LAUNCH_URL, setup);
+    launch.onMethodCall(new MethodCall("launch", null), mock(MethodChannel.Result.class));
+
+    launch.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND);
+    assertEquals(List.of("error " + Long.MAX_VALUE), events(messenger));
+
+    Map<String, Object> load = loadOf(createWith(LAUNCH_URL, 0));
+    launch.onMethodCall(new MethodCall("prepare", load), mock(MethodChannel.Result.class));
+    verify(players.get(0), times(2)).prepare();
+    launch.dispose();
+  }
+
+  @Test
+  public void withoutALaunchVideo_dartIsToldSoWhenItCreatesThePlayers() {
+    FeedPlayerPool launch = newPool(mock(BinaryMessenger.class));
+    MethodChannel.Result told = mock(MethodChannel.Result.class);
+    launch.onMethodCall(new MethodCall("launch", null), told);
+
+    launch.onMethodCall(
+        new MethodCall("create", createWith(LAUNCH_URL, 0)), mock(MethodChannel.Result.class));
+
+    assertNull(launchOf(told));
+    launch.dispose();
+  }
+
+  @Test
+  public void aSetupItCannotUse_loadsNothingAtLaunch() {
+    FeedPlayerPool launch = newPool(mock(BinaryMessenger.class));
+    players.clear();
+
+    launch.loadAtLaunch(LAUNCH_URL, new HashMap<>());
+    launch.onMethodCall(
+        new MethodCall("create", createWith(LAUNCH_URL, 0)), mock(MethodChannel.Result.class));
+
+    assertEquals(PLAYERS, players.size());
+    verify(players.get(0), times(1)).prepare();
+    launch.dispose();
+  }
+
+  @Test
+  public void aDamagedSetupFile_isNoSetup() throws Exception {
+    Files.write(
+        new File(RuntimeEnvironment.getApplication().getFilesDir(), FeedPlayerPool.SETUP_FILE_NAME)
+            .toPath(),
+        new byte[] {13, 5, 7, 99});
+
+    assertNull(FeedPlayerPool.readSetup(RuntimeEnvironment.getApplication()));
+  }
 }

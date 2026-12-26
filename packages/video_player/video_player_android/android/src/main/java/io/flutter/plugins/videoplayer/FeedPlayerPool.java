@@ -7,15 +7,24 @@ package io.flutter.plugins.videoplayer;
 import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.content.res.Configuration;
+import android.util.AtomicFile;
+import android.util.Log;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.util.UnstableApi;
 import io.flutter.plugin.common.BinaryMessenger;
 import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
+import io.flutter.plugin.common.StandardMessageCodec;
 import io.flutter.view.TextureRegistry;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
@@ -29,6 +38,14 @@ import java.util.function.Function;
 @UnstableApi
 final class FeedPlayerPool implements MethodChannel.MethodCallHandler, ComponentCallbacks2 {
   static final String CHANNEL = "buzzer/feed_player_pool";
+
+  private static final String TAG = "FeedPlayerPool";
+
+  /** In the app's files folder: the last create call, without its video ({@link #setupOf}). */
+  @VisibleForTesting static final String SETUP_FILE_NAME = "feed_player_pool.bin";
+
+  /** The number of the video {@link #loadAtLaunch} loads, until Dart gives it its own. */
+  private static final long LAUNCH_GENERATION = Long.MAX_VALUE;
 
   /** What every pooled player shares; the per-video buffer options come with each prepare. */
   static final class Options {
@@ -62,6 +79,23 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
    */
   private long loadedWithCreate = -1;
 
+  /** The video {@link #loadAtLaunch} loaded and its setup, until Dart has it or loads another. */
+  @Nullable private String launchUrl;
+
+  @Nullable private Map<String, Object> launchSetup;
+
+  /** What the first player told about that video before Dart had it. */
+  private final List<Map<String, Object>> launchEvents = new ArrayList<>();
+
+  /** Dart's number for that video, or -1 until Dart has it. */
+  private long launchVideoGeneration = -1;
+
+  /** Dart's "launch" call, until there is a launch video or Dart creates the players itself. */
+  @Nullable private MethodChannel.Result launchResult;
+
+  /** Whether Dart was told of the launch video and hears its events. */
+  private boolean isLaunchVideoTold;
+
   FeedPlayerPool(
       @NonNull Context context,
       @NonNull BinaryMessenger messenger,
@@ -87,12 +121,18 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
       player.release();
     }
     players.clear();
+    forgetLaunchVideo();
   }
 
   @Override
   public void onMethodCall(@NonNull MethodCall call, @NonNull MethodChannel.Result result) {
     if (call.method.equals("create")) {
       result.success(create(call));
+      return;
+    }
+    if (call.method.equals("launch")) {
+      launchResult = result;
+      tellLaunchVideo();
       return;
     }
     if (call.method.equals("stop")) {
@@ -119,7 +159,14 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
         Map<String, Object> load = call.arguments();
         if (player.id == 0 && generation(load) == loadedWithCreate) {
           loadedWithCreate = -1;
+        } else if (player.id == 0 && isLaunchVideo(load)) {
+          setVolume(player, load);
+          // Dart holds the player from here on, so it takes what it missed.
+          launchVideoGeneration = generation(load);
+          for (Map<String, Object> event : launchEvents) onPlayerEvent(event);
+          forgetLaunchVideo();
         } else {
+          if (player.id == 0) forgetLaunchVideo();
           prepare(player, load);
         }
         result.success(null);
@@ -177,36 +224,216 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
    * first video waited 550-620 ms behind the launch's Dart work on the main thread (Xiaomi 13 Lite).
    */
   private List<Long> create(MethodCall call) {
+    Map<String, Object> arguments = call.arguments();
     Map<String, Object> firstLoad = call.argument("prepare");
-    loadedWithCreate = firstLoad == null ? -1 : generation(firstLoad);
-    if (players.isEmpty()) {
-      Options options = new Options();
-      options.maxCacheBytes = ((Number) call.argument("maxCacheBytes")).longValue();
-      options.maxFileBytes = ((Number) call.argument("maxFileBytes")).longValue();
-      options.cacheDirectory = call.argument("cacheDirectory");
-      options.enableCache = Boolean.TRUE.equals(call.argument("enableCache"));
-      Map<String, String> headers = call.argument("httpHeaders");
-      if (headers != null) options.httpHeaders = headers;
-      options.bufferOptions = bufferOptions(call.argument("buffer"));
-      int count = ((Number) call.argument("count")).intValue();
-      for (int id = 0; id < count; id++) {
-        players.add(
-            new PooledPlayer(
-                id,
-                context,
-                textures.createSurfaceProducer(),
-                options,
-                event -> channel.invokeMethod("event", event)));
-        // It loads while the other players are created.
-        if (id == 0 && firstLoad != null) prepare(players.get(0), firstLoad);
-      }
-    } else if (firstLoad != null) {
-      // Dart's pool made again (a hot restart).
-      prepare(players.get(0), firstLoad);
+    if (launchResult != null) {
+      // No launch video, or none yet: Dart's own video is the first.
+      launchResult.success(null);
+      launchResult = null;
     }
+    boolean isLaunchVideo = false;
+    if (firstLoad != null) {
+      Map<String, Object> setup = setupOf(arguments, firstLoad);
+      if (!setup.equals(launchSetup)) {
+        new Thread(() -> writeSetup(context, setup), TAG).start();
+      }
+      if (launchSetup != null && !isSamePool(setup, launchSetup)) {
+        // The app's settings changed since the last launch.
+        releasePlayers();
+      } else {
+        isLaunchVideo = isLaunchVideo(firstLoad);
+      }
+    }
+    loadedWithCreate = firstLoad == null || isLaunchVideo ? -1 : generation(firstLoad);
+    if (!isLaunchVideo) {
+      forgetLaunchVideo();
+      // The launch loaded another video, or Dart's pool was made again (a hot restart).
+      if (!players.isEmpty() && firstLoad != null) prepare(players.get(0), firstLoad);
+    }
+    boolean isFirstToLoad = players.isEmpty() && firstLoad != null;
+    addPlayers(arguments, isFirstToLoad ? firstLoad : null);
+    return textureIds();
+  }
+
+  /** The players {@code create} asks for that are not there yet; the first loads {@code first}. */
+  private void addPlayers(
+      @NonNull Map<String, Object> create, @Nullable Map<String, Object> first) {
+    Options options = options(create);
+    int count = ((Number) create.get("count")).intValue();
+    for (int id = players.size(); id < count; id++) {
+      players.add(newPlayer(id, options));
+      // It loads while the other players are created.
+      if (id == 0 && first != null) prepare(players.get(0), first);
+    }
+  }
+
+  @NonNull
+  private List<Long> textureIds() {
     List<Long> ids = new ArrayList<>(players.size());
     for (PooledPlayer player : players) ids.add(player.textureId());
     return ids;
+  }
+
+  /** Whether the first player holds the video of {@code load} since the launch, and loaded it. */
+  private boolean isLaunchVideo(@NonNull Map<String, Object> load) {
+    return launchUrl != null && launchUrl.equals(load.get("url")) && !hasLaunchVideoFailed();
+  }
+
+  private void forgetLaunchVideo() {
+    launchUrl = null;
+    launchSetup = null;
+    launchEvents.clear();
+  }
+
+  @NonNull
+  private static Map<String, Object> launchVideoStopped() {
+    Map<String, Object> event = new HashMap<>();
+    event.put("player", 0);
+    event.put("generation", LAUNCH_GENERATION);
+    event.put("type", "error");
+    event.put("message", "stopped in the background");
+    return event;
+  }
+
+  private boolean hasLaunchVideoFailed() {
+    for (Map<String, Object> event : launchEvents) {
+      if ("error".equals(event.get("type"))) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Creates the first player as the app starts and loads {@code url} with it, muted and paused:
+   * the video the app saved for its first screen ({@link LaunchPreload}), which Dart asks for only
+   * once that screen is built. {@code setup} is the last launch's create call ({@link #readSetup}).
+   * Dart takes the video over when it prepares the same one for the same players.
+   */
+  void loadAtLaunch(@NonNull String url, @NonNull Map<String, Object> setup) {
+    // Dart was faster.
+    if (!players.isEmpty()) return;
+    try {
+      Map<String, Object> load = new HashMap<>(setup);
+      load.put("url", url);
+      load.put("generation", LAUNCH_GENERATION);
+      load.put("volume", 0);
+      players.add(newPlayer(0, options(setup)));
+      prepare(players.get(0), load);
+      launchUrl = url;
+      launchSetup = setup;
+      tellLaunchVideo();
+    } catch (RuntimeException e) {
+      // Best effort: another app version may have saved the setup. Dart's create call follows.
+      Log.e(TAG, "launch video not loaded", e);
+      releasePlayers();
+    }
+  }
+
+  /**
+   * Answers Dart's "launch" call once there is a launch video: with it, its setup, every player's
+   * texture and what the first player told so far. Its later events follow, so Home's first build
+   * finds the video with its frame. Asked for only once that build ran, it came after a "create"
+   * and a "prepare" round trip on the busy main thread, ~270 ms later (Xiaomi 13 Lite).
+   */
+  private void tellLaunchVideo() {
+    if (launchResult == null || launchUrl == null) return;
+    addPlayers(launchSetup, null);
+    Map<String, Object> launch = new HashMap<>();
+    launch.put("url", launchUrl);
+    launch.put("setup", launchSetup);
+    launch.put("textures", textureIds());
+    launch.put("events", launchEvents);
+    launchResult.success(launch);
+    launchResult = null;
+    isLaunchVideoTold = true;
+  }
+
+  @NonNull
+  private PooledPlayer newPlayer(int id, @NonNull Options options) {
+    return new PooledPlayer(
+        id, context, textures.createSurfaceProducer(), options, this::onPlayerEvent);
+  }
+
+  @SuppressWarnings("unchecked")
+  @NonNull
+  private static Options options(@NonNull Map<String, Object> create) {
+    Options options = new Options();
+    options.maxCacheBytes = asLong(create.get("maxCacheBytes"));
+    options.maxFileBytes = asLong(create.get("maxFileBytes"));
+    options.cacheDirectory = (String) create.get("cacheDirectory");
+    options.enableCache = Boolean.TRUE.equals(create.get("enableCache"));
+    Map<String, String> headers = (Map<String, String>) create.get("httpHeaders");
+    if (headers != null) options.httpHeaders = headers;
+    options.bufferOptions = bufferOptions((Map<String, Object>) create.get("buffer"));
+    return options;
+  }
+
+  /** A create call without what names its first video: the part that stays from launch to launch. */
+  @NonNull
+  private static Map<String, Object> setupOf(
+      @NonNull Map<String, Object> create, @NonNull Map<String, Object> firstLoad) {
+    Map<String, Object> setup = new HashMap<>(create);
+    setup.remove("prepare");
+    setup.put("mixWithOthers", firstLoad.get("mixWithOthers"));
+    return setup;
+  }
+
+  /**
+   * Whether the two setups ask for the same players. Their buffer options may differ: they follow
+   * the segment length of the first video each was made with.
+   */
+  private static boolean isSamePool(
+      @NonNull Map<String, Object> setup, @NonNull Map<String, Object> other) {
+    Map<String, Object> withOtherBuffer = new HashMap<>(setup);
+    withOtherBuffer.put("buffer", other.get("buffer"));
+    return withOtherBuffer.equals(other);
+  }
+
+  /** The setup of the last launch's create call, or null. Reads a file. */
+  @SuppressWarnings("unchecked")
+  @Nullable
+  static Map<String, Object> readSetup(@NonNull Context context) {
+    try {
+      byte[] saved = setupFile(context).readFully();
+      return (Map<String, Object>)
+          StandardMessageCodec.INSTANCE.decodeMessage(ByteBuffer.wrap(saved));
+    } catch (IOException | RuntimeException e) {
+      // None yet, or damaged.
+      return null;
+    }
+  }
+
+  private static void writeSetup(@NonNull Context context, @NonNull Map<String, Object> setup) {
+    AtomicFile file = setupFile(context);
+    ByteBuffer message = StandardMessageCodec.INSTANCE.encodeMessage(setup);
+    message.flip();
+    byte[] bytes = new byte[message.remaining()];
+    message.get(bytes);
+    FileOutputStream out = null;
+    try {
+      out = file.startWrite();
+      out.write(bytes);
+      file.finishWrite(out);
+    } catch (IOException e) {
+      Log.w(TAG, "setup not saved", e);
+      file.failWrite(out);
+    }
+  }
+
+  @NonNull
+  private static AtomicFile setupFile(@NonNull Context context) {
+    return new AtomicFile(new File(context.getFilesDir(), SETUP_FILE_NAME));
+  }
+
+  private void onPlayerEvent(@NonNull Map<String, Object> event) {
+    if (generation(event) == LAUNCH_GENERATION) {
+      if (launchVideoGeneration < 0) {
+        launchEvents.add(event);
+        if (isLaunchVideoTold) channel.invokeMethod("event", event);
+        return;
+      }
+      event.put("generation", launchVideoGeneration);
+    }
+    channel.invokeMethod("event", event);
   }
 
   @SuppressWarnings("unchecked")
@@ -227,8 +454,8 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
     if (volume != null) player.setVolume(volume.doubleValue());
   }
 
-  private static long generation(@NonNull Map<String, Object> load) {
-    return ((Number) load.get("generation")).longValue();
+  private static long generation(@NonNull Map<String, Object> message) {
+    return ((Number) message.get("generation")).longValue();
   }
 
   @NonNull
@@ -267,6 +494,8 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
     // Off the screen, nothing is about to play.
     if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) audioOutput.stop();
     if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+      // Stopped before Dart has it, the launch video loads anew with Dart's call.
+      if (launchUrl != null) onPlayerEvent(launchVideoStopped());
       for (PooledPlayer player : players) {
         if (player.id != focusedPlayer || !player.hasFirstFrame()) player.stop();
       }

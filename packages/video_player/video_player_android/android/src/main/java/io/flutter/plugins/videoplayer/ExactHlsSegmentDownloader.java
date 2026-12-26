@@ -67,6 +67,7 @@ final class ExactHlsSegmentDownloader implements Downloader {
   private volatile boolean canceled;
   private volatile boolean handedOff;
   @Nullable private volatile CacheWriter currentWriter;
+  @Nullable private Runnable onPlaylistsCached;
   /** Wakes a download waiting for the players when it is canceled or handed off. */
   private final Object waitSignal = new Object();
 
@@ -158,6 +159,10 @@ final class ExactHlsSegmentDownloader implements Downloader {
       }
     }
 
+    if (onPlaylistsCached != null) {
+      onPlaylistsCached.run();
+    }
+
     List<HlsMediaPlaylist.Segment> hlsSegments = mediaPlaylist.segments;
     int limit = Math.min(segmentCount, hlsSegments.size());
     HashSet<Uri> seenEncryptionKeyUris = new HashSet<>();
@@ -238,6 +243,11 @@ final class ExactHlsSegmentDownloader implements Downloader {
       writer.cancel();
     }
     wake();
+  }
+
+  /** Runs {@code action} once the playlists the video's player reads first are in the cache. */
+  void setOnPlaylistsCached(@NonNull Runnable action) {
+    onPlaylistsCached = action;
   }
 
   /** Whether a thread runs this download, or ran it: until then it waits in a queue. */
