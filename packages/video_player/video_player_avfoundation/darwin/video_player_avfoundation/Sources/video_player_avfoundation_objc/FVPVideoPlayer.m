@@ -168,6 +168,9 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
 
   _player = [avFactory playerWithPlayerItem:item];
   _player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
+  // An AirPlay TV would load the video itself, which it can't from the cache server on 127.0.0.1.
+  // The picture is drawn by the app, so it stays on this device and only the sound goes to the TV.
+  _player.allowsExternalPlayback = NO;
 
   // Configure output. AVVideoColorPropertiesKey must be declared on the output settings (not on
   // pixel buffer attributes, where AVFoundation silently ignores it) so that HDR sources are

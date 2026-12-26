@@ -108,14 +108,6 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
   if (self) {
     _networkLock = OS_UNFAIR_LOCK_INIT;
     _networkKind = FVPNetworkKindUnknown;
-    // Leave enableAirPlaySupport at its library default (YES, i.e. proxy served from the
-    // device's real LAN IP rather than localhost). HLSAssetParser's hls_restoreOriginalUrl:
-    // (used to resolve variant/nested playlist URLs back out of an already-proxied HLS
-    // playlist) only recognizes the literal string "localhost" or the actual resolved LAN IP
-    // as proxy host prefixes -- it has no case for the literal "127.0.0.1" that
-    // SJMediaCacheServer.m falls back to when AirPlay support is disabled. Forcing
-    // localhost-only here breaks HLS (m3u8) caching, even though simple FILE-asset caching
-    // still works.
     _videoPlayerOptions = [[FVPVideoPlayerOptions alloc] init];
     _prefetchTasksByURL = [NSMutableDictionary dictionary];
 
@@ -124,6 +116,9 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
     // main thread at plugin registration, during launch.
     dispatch_async(FVPVideoPlayerCacheManager.cacheServerStartQueue, ^{
       SJMediaCacheServer *server = SJMediaCacheServer.shared;
+      // Listens on 127.0.0.1. The library's default, the Wi-Fi address (for AirPlay), is gone once
+      // the Wi-Fi is, and every device in the same network could use the server.
+      server.enableAirPlaySupport = NO;
       server.maxConcurrentPrefetchCount = FVPMaxConcurrentPrefetchCount;
       server.cacheMaxDiskAge = FVPCacheMaxDiskAge;
       server.cacheReservedFreeDiskSpace = FVPCacheReservedFreeDiskSpace;

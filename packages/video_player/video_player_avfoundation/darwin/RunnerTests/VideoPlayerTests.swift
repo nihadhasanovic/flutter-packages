@@ -745,7 +745,8 @@ private let hlsAudioTestURI =
 
     startQueue.resume()
     startQueue.sync {}
-    #expect(cacheManager.resolvedURL(for: url) != url)
+    // Not on the Wi-Fi address, which goes away with the Wi-Fi.
+    #expect(cacheManager.resolvedURL(for: url)?.host == "127.0.0.1")
   }
 
   // MARK: - Audio Track Tests
