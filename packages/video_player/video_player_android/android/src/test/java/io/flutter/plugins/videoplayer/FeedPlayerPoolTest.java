@@ -281,9 +281,9 @@ public class FeedPlayerPoolTest {
         /* lastRebufferRealtimeMs= */ 0);
   }
 
-  // Shown before enough of it is buffered to play.
+  // Its first frame alone would stand still in place of the cover, as if the video did not load.
   @Test
-  public void aVideoIsReadyOnceItsFirstFrameShows() {
+  public void aVideoIsReadyOnceItCanPlay() {
     BinaryMessenger messenger = mock(BinaryMessenger.class);
     players.clear();
     FeedPlayerPool feed = newPool(messenger);
@@ -294,13 +294,11 @@ public class FeedPlayerPoolTest {
     ExoPlayer player = players.get(1);
     when(player.getPlaybackState()).thenReturn(Player.STATE_BUFFERING);
     when(player.getDuration()).thenReturn(9_000L);
+    when(player.getVideoSize()).thenReturn(new VideoSize(720, 1280));
 
     moves(1);
-    // Its size comes after the frame here: shown without it, it would have the wrong shape.
-    assertEquals(List.of("firstFrame 7"), events(messenger));
-    when(player.getVideoSize()).thenReturn(new VideoSize(720, 1280));
     listener(player).onVideoSizeChanged(player.getVideoSize());
-    assertEquals(List.of("firstFrame 7", "ready 7"), events(messenger));
+    assertEquals(List.of("firstFrame 7"), events(messenger));
 
     listener(player).onPlaybackStateChanged(Player.STATE_READY);
     assertEquals(List.of("firstFrame 7", "ready 7"), events(messenger));
