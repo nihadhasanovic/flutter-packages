@@ -65,6 +65,13 @@ final class NetworkPriority {
 
   static final long SAMPLE_INTERVAL_MS = 150;
 
+  /**
+   * What a video ahead loads before it leaves the network to the others ({@link #isAheadShort}).
+   * Able to play from half a second on, it still stood on landing where the phone's sound output
+   * starts only once it was given about that much sound: the rest had to come first.
+   */
+  static final long AHEAD_BUFFER_MS = 700;
+
   /** Longest a preload read waits in one go, so a stuck player cannot block preloads forever. */
   static final long MAX_PRELOAD_WAIT_MS = 20000;
 
@@ -169,6 +176,20 @@ final class NetworkPriority {
    */
   static boolean shouldHeldVideoWait(@NonNull String url) {
     return starved && !url.equals(starvedUrl);
+  }
+
+  /**
+   * Whether the paused {@code player}, not left by the user, still loads what its video needs to
+   * move at once on landing.
+   */
+  @MainThread
+  static boolean isAheadShort(@NonNull ExoPlayer player) {
+    if (left.contains(player)) return false;
+    int playbackState = player.getPlaybackState();
+    return playbackState == Player.STATE_BUFFERING
+        || (playbackState == Player.STATE_READY
+            && player.isLoading()
+            && player.getTotalBufferedDuration() < AHEAD_BUFFER_MS);
   }
 
   /**

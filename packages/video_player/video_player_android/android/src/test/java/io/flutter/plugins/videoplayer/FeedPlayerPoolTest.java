@@ -258,6 +258,43 @@ public class FeedPlayerPoolTest {
     feed.dispose();
   }
 
+  // Able to play from half a second on, it stood on landing where the sound output wanted more.
+  @Test
+  public void aVideoAheadLoadsUntilItsSoundCanStartToo() {
+    FeedPlayerPool feed = newPool(mock(BinaryMessenger.class));
+    loadControls.clear();
+    players.clear();
+    Map<String, Object> buffer = buffer();
+    buffer.put("playingMinBufferMs", 2000);
+    buffer.put("playingMaxBufferMs", 2000);
+    Map<String, Object> create = create();
+    create.put("buffer", buffer);
+    feed.onMethodCall(new MethodCall("create", create), mock(MethodChannel.Result.class));
+    Map<String, Object> load = load(1);
+    load.put("buffer", buffer);
+    feed.onMethodCall(new MethodCall("prepare", load), mock(MethodChannel.Result.class));
+    LoadControl loadControl = loadControls.get(1);
+    loadControl.onPrepared(PlayerId.UNSET);
+    moves(1);
+    NetworkPriority.setForegroundStarvedForTest(true);
+    ExoPlayer player = players.get(1);
+    when(player.getPlaybackState()).thenReturn(Player.STATE_READY);
+    when(player.isLoading()).thenReturn(true);
+    when(player.getTotalBufferedDuration()).thenReturn(500L);
+
+    listener(player).onPlaybackStateChanged(Player.STATE_READY);
+    Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS);
+    NetworkPriority.setForegroundStarvedForTest(true);
+    assertTrue(loadControl.shouldContinueLoading(paused()));
+
+    when(player.getTotalBufferedDuration()).thenReturn(700L);
+    Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS);
+    NetworkPriority.setForegroundStarvedForTest(true);
+    assertFalse(loadControl.shouldContinueLoading(paused()));
+    NetworkPriority.setForegroundStarvedForTest(false);
+    feed.dispose();
+  }
+
   /** What the load control is asked about a paused player with little buffered. */
   private static LoadControl.Parameters paused() {
     Timeline timeline =

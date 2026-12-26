@@ -59,6 +59,9 @@ final class PooledPlayer
     void onEvent(@NonNull Map<String, Object> event);
   }
 
+  /** How often a video ahead is looked at until it has loaded enough to be held. */
+  private static final long HOLD_LOOK_INTERVAL_MS = 50;
+
   final int id;
   private final ExoPlayer player;
   private final TextureRegistry.SurfaceProducer surfaceProducer;
@@ -71,6 +74,7 @@ final class PooledPlayer
   private final FeedPlayerPool.Options options;
 
   private final Handler mainHandler = new Handler(Looper.getMainLooper());
+  private final Runnable holdOnceLoaded = this::holdOnceLoaded;
 
   /** Holds this player's reads while the user is not on it and is on a video short of buffer. */
   private final HeldLoadGate heldLoads = new HeldLoadGate();
@@ -196,6 +200,7 @@ final class PooledPlayer
       @NonNull VideoPlayerBufferOptions bufferOptions,
       boolean mixWithOthers,
       @Nullable Runnable stopPreload) {
+    mainHandler.removeCallbacks(holdOnceLoaded);
     stopPreload();
     this.stopPreload = stopPreload;
     this.generation = generation;
@@ -305,6 +310,21 @@ final class PooledPlayer
     prepareStoppedInBackground();
   }
 
+  /**
+   * A video ahead plays at once on landing: once it has loaded what that takes, the rest of its
+   * segment can wait. Held from its first frame, which can come before its sound, it had to load
+   * that sound after the landing.
+   */
+  private void holdOnceLoaded() {
+    if (player.getPlayWhenReady() || isFocused) return;
+    if (NetworkPriority.isAheadShort(player)) {
+      mainHandler.removeCallbacks(holdOnceLoaded);
+      mainHandler.postDelayed(holdOnceLoaded, HOLD_LOOK_INTERVAL_MS);
+      return;
+    }
+    hold();
+  }
+
   /** The user is not on this video: it loads only while the one they are on has enough buffer. */
   private void hold() {
     heldLoads.setHeld(true);
@@ -315,6 +335,7 @@ final class PooledPlayer
 
   /** The user moved on from this video: its download closes until they come back to it. */
   private void leave() {
+    mainHandler.removeCallbacks(holdOnceLoaded);
     stopPreload();
     heldLoads.leave();
     NetworkPriority.setLeft(player, true);
@@ -427,11 +448,7 @@ final class PooledPlayer
   public void onPlaybackStateChanged(int playbackState) {
     if (playbackState == Player.STATE_READY) {
       reportReady();
-      // A video ahead plays at once on landing: the rest of its segment can wait. Held from its first
-      // frame, which can come before its sound, it had to load that sound after the landing.
-      if (!player.getPlayWhenReady() && !isFocused) {
-        hold();
-      }
+      holdOnceLoaded();
     }
     if (playbackState == Player.STATE_ENDED) {
       // Not looping, the video played to its end: the texture players' "completed".
