@@ -19,15 +19,15 @@ import java.util.Map;
 /**
  * Stops the segment downloads of a pooled player the user is not on. A video left (paused after
  * playing or focused, or parked) closes its download until the user comes back to it ({@link
- * #leave}). A video ahead that shows its first frame holds its reads while the video the user is on
- * is short of buffer ({@link NetworkPriority#shouldHeldVideoWait}).
+ * #leave}). A video ahead that can start holds its reads while the video the user is on is short of
+ * buffer ({@link NetworkPriority#shouldHeldVideoWait}).
  *
  * <p>The load control stops a paused player only between segments: a left video's segment still
  * downloading went on to its end beside the first segment of the video landed on. Swiped through
  * 0.6-0.35 s apart at 20 Mbit/s, about two such downloads were running at each landing against at
  * most one of the landed video's own, and over half of the bytes were segments of videos already
- * swiped past. A video ahead loads until its first frame, which shows on landing in place of the
- * cover, and the rest of its segment waits.
+ * swiped past. A video ahead loads until it can start, so that it moves on landing, and the rest of
+ * its segment waits.
  *
  * <p>A held read does not stop the download: the socket's receive buffer (1 MB to start on
  * Android) took in most of a first segment meanwhile, and the rest arrived within 50 ms of a 1.2 s

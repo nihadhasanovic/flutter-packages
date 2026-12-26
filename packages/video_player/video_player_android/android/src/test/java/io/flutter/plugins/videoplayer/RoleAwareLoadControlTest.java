@@ -66,20 +66,20 @@ public final class RoleAwareLoadControlTest {
   }
 
   @Test
-  public void aPausedPlayerLoadsTowardItsFirstFrameWhileThePlayingOneIsStarved() {
+  public void aPausedPlayerLoadsTowardItsStartWhileThePlayingOneIsStarved() {
     LoadControl.Parameters paused = params(false, 0);
     when(delegate.shouldContinueLoading(paused)).thenReturn(true);
     NetworkPriority.setForegroundStarvedForTest(true);
     assertFalse(loadControl.shouldContinueLoading(paused));
 
-    loadControl.setLoadsFirstFrame(true);
+    loadControl.setLoadsUntilReady(true);
     assertTrue(loadControl.shouldContinueLoading(paused));
     // Still capped.
     LoadControl.Parameters atCap = params(false, PRELOAD_BUFFER_US);
     when(delegate.shouldContinueLoading(atCap)).thenReturn(true);
     assertFalse(loadControl.shouldContinueLoading(atCap));
 
-    loadControl.setLoadsFirstFrame(false);
+    loadControl.setLoadsUntilReady(false);
     assertFalse(loadControl.shouldContinueLoading(paused));
   }
 

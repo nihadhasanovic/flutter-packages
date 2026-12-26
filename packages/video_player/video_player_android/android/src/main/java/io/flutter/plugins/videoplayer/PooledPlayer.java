@@ -206,7 +206,7 @@ final class PooledPlayer
     player.setPlayWhenReady(false);
     setFocused(false);
     if (roleAwareLoadControl != null) {
-      roleAwareLoadControl.setLoadsFirstFrame(true);
+      roleAwareLoadControl.setLoadsUntilReady(true);
     }
     // The paused-player cap, the cache-aware track selection and the data source follow the video.
     int preloadCapMs = VideoPlayer.resolveLoadControlMs(bufferOptions)[2];
@@ -300,7 +300,7 @@ final class PooledPlayer
   private void hold() {
     heldLoads.setHeld(true);
     if (roleAwareLoadControl != null) {
-      roleAwareLoadControl.setLoadsFirstFrame(false);
+      roleAwareLoadControl.setLoadsUntilReady(false);
     }
   }
 
@@ -310,7 +310,7 @@ final class PooledPlayer
     heldLoads.leave();
     NetworkPriority.setLeft(player, true);
     if (roleAwareLoadControl != null) {
-      roleAwareLoadControl.setLoadsFirstFrame(false);
+      roleAwareLoadControl.setLoadsUntilReady(false);
     }
   }
 
@@ -416,7 +416,14 @@ final class PooledPlayer
 
   @Override
   public void onPlaybackStateChanged(int playbackState) {
-    if (playbackState == Player.STATE_READY) reportReady();
+    if (playbackState == Player.STATE_READY) {
+      reportReady();
+      // A video ahead plays at once on landing: the rest of its segment can wait. Held from its first
+      // frame, which can come before its sound, it had to load that sound after the landing.
+      if (!player.getPlayWhenReady() && !isFocused) {
+        hold();
+      }
+    }
     if (playbackState == Player.STATE_ENDED) {
       // Not looping, the video played to its end: the texture players' "completed".
       if (Vpm.isEnabled()) Vpm.log("completed id=" + fileName + " pool=" + id);
@@ -461,9 +468,8 @@ final class PooledPlayer
   }
 
   /**
-   * A video whose first frame shows is ready too, before enough of it is buffered to play: a video
-   * ahead stops loading at that frame ({@link #hold}), and landed on it showed its cover until the
-   * rest had come. Played, it moves by itself once it can.
+   * A video whose first frame shows is ready too, before enough of it is buffered to play: landed
+   * on, it showed its cover until the rest had come. Played, it moves by itself once it can.
    */
   private void reportReadyAtFirstFrame() {
     if (hasFirstFrame
@@ -554,10 +560,6 @@ final class PooledPlayer
   private void onFirstFrameOnSurface(long shownGeneration) {
     if (shownGeneration != generation) return;
     hasFirstFrame = true;
-    // A video ahead: its first frame shows on landing; the rest of its segment can wait.
-    if (!player.getPlayWhenReady() && !isFocused) {
-      hold();
-    }
     if (Vpm.isEnabled()) {
       Vpm.log(
           "firstFrame id=" + fileName + " sinceCreateMs=" + (SystemClock.elapsedRealtime() - preparedAtMs)

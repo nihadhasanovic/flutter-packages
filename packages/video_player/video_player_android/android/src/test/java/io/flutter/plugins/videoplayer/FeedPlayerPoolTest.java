@@ -5,7 +5,9 @@
 package io.flutter.plugins.videoplayer;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
@@ -13,11 +15,17 @@ import android.content.ComponentCallbacks2;
 import android.os.Looper;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.Format;
+import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.Timeline;
 import androidx.media3.common.VideoSize;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.LoadControl;
 import androidx.media3.exoplayer.PlayerMessage;
+import androidx.media3.exoplayer.analytics.PlayerId;
+import androidx.media3.exoplayer.source.MediaSource;
+import androidx.media3.exoplayer.source.SinglePeriodTimeline;
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener;
 import io.flutter.plugin.common.BinaryMessenger;
 import io.flutter.plugin.common.MethodCall;
@@ -48,6 +56,7 @@ public class FeedPlayerPoolTest {
   private static final int PLAYERS = 3;
 
   private final List<ExoPlayer> players = new ArrayList<>();
+  private final List<LoadControl> loadControls = new ArrayList<>();
   private MockedConstruction<ExoPlayer.Builder> builders;
   private FeedPlayerPool pool;
   private long generation;
@@ -58,6 +67,7 @@ public class FeedPlayerPoolTest {
         mockConstruction(
             ExoPlayer.Builder.class,
             (builder, context) -> {
+              loadControls.add((LoadControl) context.arguments().get(4));
               ExoPlayer player = mock(ExoPlayer.class);
               when(player.getPlaybackState()).thenReturn(Player.STATE_IDLE);
               when(player.getAudioAttributes()).thenReturn(AudioAttributes.DEFAULT);
@@ -209,7 +219,58 @@ public class FeedPlayerPoolTest {
     order.verify(players.get(1)).setVolume(0f);
   }
 
-  // A video ahead stops loading at its first frame, with less buffered than it needs to play.
+  // Its first frame can come before its sound: held from there, it had its sound to load on landing.
+  @Test
+  public void aVideoAheadLoadsUntilItCanPlay() {
+    FeedPlayerPool feed = newPool(mock(BinaryMessenger.class));
+    loadControls.clear();
+    Map<String, Object> buffer = buffer();
+    buffer.put("playingMinBufferMs", 2000);
+    buffer.put("playingMaxBufferMs", 2000);
+    Map<String, Object> create = create();
+    create.put("buffer", buffer);
+    players.clear();
+    feed.onMethodCall(new MethodCall("create", create), mock(MethodChannel.Result.class));
+    Map<String, Object> load = load(1);
+    load.put("buffer", buffer);
+    feed.onMethodCall(new MethodCall("prepare", load), mock(MethodChannel.Result.class));
+    LoadControl loadControl = loadControls.get(1);
+    loadControl.onPrepared(PlayerId.UNSET);
+
+    moves(1);
+    NetworkPriority.setForegroundStarvedForTest(true);
+    assertTrue(loadControl.shouldContinueLoading(paused()));
+
+    listener(players.get(1)).onPlaybackStateChanged(Player.STATE_READY);
+    assertFalse(loadControl.shouldContinueLoading(paused()));
+    NetworkPriority.setForegroundStarvedForTest(false);
+    feed.dispose();
+  }
+
+  /** What the load control is asked about a paused player with little buffered. */
+  private static LoadControl.Parameters paused() {
+    Timeline timeline =
+        new SinglePeriodTimeline(
+            /* durationUs= */ 9_000_000,
+            /* isSeekable= */ true,
+            /* isDynamic= */ false,
+            /* useLiveConfiguration= */ false,
+            /* manifest= */ null,
+            MediaItem.fromUri("https://example.com/1.m3u8"));
+    return new LoadControl.Parameters(
+        PlayerId.UNSET,
+        timeline,
+        new MediaSource.MediaPeriodId(timeline.getUidOfPeriod(0)),
+        /* playbackPositionUs= */ 0,
+        /* bufferedDurationUs= */ 100_000,
+        /* playbackSpeed= */ 1f,
+        /* playWhenReady= */ false,
+        /* rebuffering= */ false,
+        /* targetLiveOffsetUs= */ 0,
+        /* lastRebufferRealtimeMs= */ 0);
+  }
+
+  // Shown before enough of it is buffered to play.
   @Test
   public void aVideoIsReadyOnceItsFirstFrameShows() {
     BinaryMessenger messenger = mock(BinaryMessenger.class);

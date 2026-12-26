@@ -27,9 +27,8 @@ import java.util.Set;
  * <ul>
  *   <li>While a playing player is loading and has less than {@link #STARVED_BUFFER_MS} buffered,
  *       {@link #isForegroundStarved()} is true: paused players stop loading ({@link
- *       RoleAwareLoadControl}), except one still loading toward its first frame, and the
- *       segment a left video or a video ahead with its first frame is downloading stops reading
- *       ({@link HeldLoadGate}).
+ *       RoleAwareLoadControl}), except one still loading toward its start, and the segment a left
+ *       video or a video ahead that can start is downloading stops reading ({@link HeldLoadGate}).
  *   <li>Data-only preloads ({@link ExactHlsSegmentDownloader}) pause between reads while {@link
  *       #shouldPreloadsWait()}: a playing player is starved, or a player is still initializing
  *       (buffering before it was first ready). The video the user lands on is initializing too,
