@@ -235,6 +235,28 @@ public class FeedPlayerPoolTest {
     feed.dispose();
   }
 
+  // Stored narrower than it is shown, it would be stretched.
+  @Test
+  public void aVideoOfNonSquarePixelsReportsTheWidthItIsShownAt() {
+    BinaryMessenger messenger = mock(BinaryMessenger.class);
+    players.clear();
+    FeedPlayerPool feed = newPool(messenger);
+    feed.onMethodCall(new MethodCall("create", create()), mock(MethodChannel.Result.class));
+    feed.onMethodCall(new MethodCall("prepare", load(1)), mock(MethodChannel.Result.class));
+    when(players.get(1).getVideoSize()).thenReturn(new VideoSize(360, 640, 1.5f));
+
+    listener(players.get(1)).onPlaybackStateChanged(Player.STATE_READY);
+
+    ArgumentCaptor<ByteBuffer> message = ArgumentCaptor.forClass(ByteBuffer.class);
+    verify(messenger).send(eq(FeedPlayerPool.CHANNEL), message.capture(), any());
+    message.getValue().rewind();
+    Map<String, Object> ready =
+        StandardMethodCodec.INSTANCE.decodeMethodCall(message.getValue()).arguments();
+    assertEquals(540, ready.get("width"));
+    assertEquals(640, ready.get("height"));
+    feed.dispose();
+  }
+
   // --- The video the app saved for its first screen, loaded before Dart asks for it. ---
 
   private static final String LAUNCH_URL = "https://example.com/launch.m3u8";

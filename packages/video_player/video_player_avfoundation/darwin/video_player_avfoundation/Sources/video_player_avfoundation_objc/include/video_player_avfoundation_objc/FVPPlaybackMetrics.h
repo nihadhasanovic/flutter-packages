@@ -15,7 +15,9 @@ NS_SWIFT_NAME(PlaybackMetrics)
 @property(class, nonatomic, readonly) FVPPlaybackMetrics *sharedInstance NS_SWIFT_NAME(shared);
 
 /// Version of the metrics channel API, the same on Android.
-@property(class, nonatomic, readonly) NSInteger version;
+/// Not named `version`: that would override NSObject's +version (NSCoder class versioning), and
+/// Swift would resolve `PlaybackMetrics.version` to that method, passing a closure to the codec.
+@property(class, nonatomic, readonly) NSInteger apiVersion;
 
 + (NSString *)keyForURL:(NSURL *)url;
 + (NSString *)variantForURL:(NSURL *)url;

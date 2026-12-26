@@ -17,6 +17,18 @@ static void *playbackLikelyToKeepUpContext = &playbackLikelyToKeepUpContext;
 static void *rateContext = &rateContext;
 static void *presentationSizeContext = &presentationSizeContext;
 
+/// Queue for reading AVPlayerItem.accessLog off the main thread.
+static dispatch_queue_t FVPAccessLogQueue(void) {
+  static dispatch_queue_t queue;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    queue = dispatch_queue_create(
+        "io.flutter.video_player.access_log",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+  });
+  return queue;
+}
+
 /// The key name for loading AVURLAsset variants property asynchronously.
 /// Note: Apple does not provide a constant for this key.
 /// AVURLAsset.variants is documented via Apple's current async-loading API docs:
@@ -153,6 +165,22 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
   _player = [avFactory playerWithPlayerItem:item];
   _player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
 
+#if TARGET_OS_IOS
+  // Allow the video to follow an AirPlay route to an external device.
+  //
+  // allowsExternalPlayback already defaults to YES, but
+  // usesExternalPlaybackWhileExternalScreenIsActive defaults to NO, so the
+  // player deliberately keeps the picture on the device whenever an external
+  // screen is active. The result is that selecting an AirPlay route changes the
+  // audio route while the video stays on the phone and the TV only receives a
+  // mirrored copy of the screen.
+  //
+  // Verified on an Apple TV: with both set, the receiver plays the stream
+  // itself and the local surface is released.
+  _player.allowsExternalPlayback = YES;
+  _player.usesExternalPlaybackWhileExternalScreenIsActive = YES;
+#endif
+
   // Configure output. AVVideoColorPropertiesKey must be declared on the output settings (not on
   // pixel buffer attributes, where AVFoundation silently ignores it) so that HDR sources are
   // tone-mapped to BT.709 SDR for the Flutter texture.
@@ -167,6 +195,10 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
     (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
   };
   _pixelBufferSource = [avFactory videoOutputWithOutputSettings:outputSettings];
+  // Added now rather than once the item is ready to play: on iOS 17+, adding an output to a ready
+  // item makes AVFoundation reconfigure it and wait on the main thread for the player's command
+  // queue, 20-45 ms while a video is starting.
+  [_player.currentItem addOutput:_pixelBufferSource.videoOutput];
 
   [asset loadValuesAsynchronouslyForKeys:@[ @"tracks" ] completionHandler:assetCompletionHandler];
 
@@ -297,7 +329,7 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
   videoComposition.renderSize = CGSizeMake(width, height);
 
   videoComposition.sourceTrackIDForFrameTiming = videoTrack.trackID;
-  if (CMTIME_IS_VALID(videoTrack.minFrameDuration)) {
+  if (FVPFrameDurationIsValid(videoTrack.minFrameDuration)) {
     videoComposition.frameDuration = videoTrack.minFrameDuration;
   } else {
     NSLog(@"Warning: videoTrack.minFrameDuration for input video is invalid, please report this to "
@@ -350,9 +382,22 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
       ![self.eventListener respondsToSelector:@selector(videoPlayerDidChangeVideoSize:bitrate:)]) {
     return;
   }
-  double indicatedBitrate = item.accessLog.events.lastObject.indicatedBitrate;
-  int64_t bitrate = indicatedBitrate > 0 ? (int64_t)indicatedBitrate : 0;
-  [self.eventListener videoPlayerDidChangeVideoSize:size bitrate:bitrate];
+  // accessLog is a synchronous round trip to the media server. Sizes arrive while a feed swipe sets
+  // up the next players, when that server is busiest: on the main thread the read took 20-90 ms
+  // per call and stalled the swipe animation. Read it on a serial queue, which keeps the reports in
+  // order, and report from the main thread.
+  __weak typeof(self) weakSelf = self;
+  dispatch_async(FVPAccessLogQueue(), ^{
+    double indicatedBitrate = item.accessLog.events.lastObject.indicatedBitrate;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      typeof(self) strongSelf = weakSelf;
+      if (strongSelf == nil || strongSelf->_disposed || strongSelf.player.currentItem != item) {
+        return;
+      }
+      int64_t bitrate = indicatedBitrate > 0 ? (int64_t)indicatedBitrate : 0;
+      [strongSelf.eventListener videoPlayerDidChangeVideoSize:size bitrate:bitrate];
+    });
+  });
 }
 
 - (void)reportStatusForPlayerItem:(AVPlayerItem *)item {
@@ -366,7 +411,10 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
       break;
     case AVPlayerItemStatusReadyToPlay:
       if (!_isInitialized) {
-        [item addOutput:self.pixelBufferSource.videoOutput];
+        AVPlayerItemVideoOutput *videoOutput = self.pixelBufferSource.videoOutput;
+        if (videoOutput && ![item.outputs containsObject:videoOutput]) {
+          [item addOutput:videoOutput];
+        }
         [self reportInitialized];
         [self updatePlayingState];
       }
@@ -498,6 +546,19 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
 }
 
 - (void)seekTo:(NSInteger)position completion:(void (^)(FlutterError *_Nullable))completion {
+  // A paused player already at the position has nothing to seek. Feeds seek a
+  // preloaded video to its start right before playing it; on iOS 17+ that
+  // seek still goes through the player's command queue, and the play and
+  // video output setup that follow wait behind it, which blocked the main
+  // thread for 30-70 ms while the swiped-to page was settling.
+  if (!_isPlaying && FVPCMTimeToMillis([_player currentTime]) == position) {
+    if (completion) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        completion(nil);
+      });
+    }
+    return;
+  }
   CMTime targetCMTime = CMTimeMake(position, 1000);
   CMTimeValue duration = _player.currentItem.asset.duration.value;
   // Without adding tolerance when seeking to duration,

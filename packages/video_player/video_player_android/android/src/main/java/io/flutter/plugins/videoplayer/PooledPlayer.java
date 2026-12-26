@@ -444,7 +444,11 @@ final class PooledPlayer
     Map<String, Object> event = event("ready");
     event.put("durationMs", player.getDuration());
     VideoSize size = player.getVideoSize();
-    event.put("width", size.width);
+    // The display width: a video of non-square pixels is stored narrower or wider.
+    float pixelRatio = size.pixelWidthHeightRatio;
+    event.put(
+        "width",
+        size.width == 0 || pixelRatio <= 0 ? size.width : Math.max(1, Math.round(size.width * pixelRatio)));
     event.put("height", size.height);
     Format format = player.getVideoFormat();
     int rotation = 0;

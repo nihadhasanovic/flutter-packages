@@ -367,4 +367,32 @@ public class VideoPlayerPluginTest {
     for (int i = 0; i < 200 && meter.get(null) == null; i++) Thread.sleep(10);
     assertNotNull(meter.get(null));
   }
+
+  @Test
+  public void textureVideoPlayerGetsItsSurfaceProducerFromVideoSurfaceProducers() {
+    try (MockedStatic<TextureVideoPlayer> mockedTextureVideoPlayerStatic =
+            mockStatic(TextureVideoPlayer.class);
+        MockedStatic<VideoSurfaceProducers> mockedVideoSurfaceProducersStatic =
+            mockStatic(VideoSurfaceProducers.class)) {
+      mockedTextureVideoPlayerStatic
+          .when(() -> TextureVideoPlayer.create(any(), any(), any(), any(), any(), any(), any()))
+          .thenReturn(mock(TextureVideoPlayer.class));
+      mockedVideoSurfaceProducersStatic
+          .when(() -> VideoSurfaceProducers.create(mockTextureRegistry))
+          .thenReturn(mockSurfaceProducer);
+
+      final CreationOptions options =
+          new CreationOptions(
+              "https://flutter.github.io/assets-for-api-docs/assets/videos/bee.mp4",
+              null,
+              new HashMap<>(),
+              null, null, null, null);
+
+      plugin.createForTextureView(options);
+
+      // VideoSurfaceProducers picks the producer that avoids the MediaTek Mali staircase.
+      mockedVideoSurfaceProducersStatic.verify(
+          () -> VideoSurfaceProducers.create(mockTextureRegistry));
+    }
+  }
 }

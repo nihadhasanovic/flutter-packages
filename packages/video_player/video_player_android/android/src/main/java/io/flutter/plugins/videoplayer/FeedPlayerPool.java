@@ -361,7 +361,7 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
   @NonNull
   private PooledPlayer newPlayer(int id, @NonNull Options options) {
     return new PooledPlayer(
-        id, context, textures.createSurfaceProducer(), options, this::onPlayerEvent);
+        id, context, VideoSurfaceProducers.create(textures), options, this::onPlayerEvent);
   }
 
   @SuppressWarnings("unchecked")

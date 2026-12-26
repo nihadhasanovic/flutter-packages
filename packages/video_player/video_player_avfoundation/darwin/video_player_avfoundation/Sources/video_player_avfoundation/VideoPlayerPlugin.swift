@@ -113,7 +113,7 @@ public final class VideoPlayerPlugin: NSObject, FlutterPlugin, AVFoundationVideo
     let arguments = call.arguments as? [String: Any]
     switch call.method {
     case "version":
-      result(PlaybackMetrics.version)
+      result(PlaybackMetrics.apiVersion)
     case "transferStats":
       guard let string = arguments?["url"] as? String, let url = URL(string: string) else {
         result(nil)
@@ -127,18 +127,29 @@ public final class VideoPlayerPlugin: NSObject, FlutterPlugin, AVFoundationVideo
         result(nil)
         return
       }
-      result(Self.playerStats(of: item))
+      // accessLog is a synchronous round trip to the media server, which blocked the main thread
+      // for tens of milliseconds while the feed was setting up players. Read it off the main
+      // thread; the result has to be sent from the main thread.
+      let presentationSize = item.presentationSize
+      Self.accessLogQueue.async {
+        let stats = Self.playerStats(of: item, presentationSize: presentationSize)
+        DispatchQueue.main.async { result(stats) }
+      }
     default:
       result(FlutterMethodNotImplemented)
     }
   }
 
+  private static let accessLogQueue = DispatchQueue(
+    label: "io.flutter.video_player.metrics_access_log", qos: .utility)
+
   /// The current variant, from the item's presentation size and access log, and totals over the
   /// access log. Each access log event covers one variant (or a seek).
-  private static func playerStats(of item: AVPlayerItem) -> [String: Any] {
+  private static func playerStats(of item: AVPlayerItem, presentationSize: CGSize) -> [String: Any]
+  {
     var stats: [String: Any] = [
-      "width": Int(item.presentationSize.width),
-      "height": Int(item.presentationSize.height),
+      "width": Int(presentationSize.width),
+      "height": Int(presentationSize.height),
       "firstFrameEpochMs": -1,
     ]
     let events = item.accessLog()?.events ?? []
