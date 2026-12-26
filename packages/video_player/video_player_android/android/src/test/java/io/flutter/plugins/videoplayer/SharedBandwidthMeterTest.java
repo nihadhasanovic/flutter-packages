@@ -60,10 +60,18 @@ public final class SharedBandwidthMeterTest {
 
   @Test
   public void aMeterStartsFromAQuarterOfTheLastWifiSpeed_onWifiOnly() {
-    keep(100_000_000);
+    keep(40_000_000);
 
-    assertEquals(25_000_000, startOn(C.NETWORK_TYPE_WIFI));
+    assertEquals(10_000_000, startOn(C.NETWORK_TYPE_WIFI));
     assertEquals(media3StartOn(C.NETWORK_TYPE_4G), startOn(C.NETWORK_TYPE_4G));
+  }
+
+  // This Wi-Fi may be a slow one, where the neighbours' loads hold back the video on screen.
+  @Test
+  public void aFastLastSpeed_doesNotCountAsAFastNetworkYet() {
+    keep(300_000_000);
+
+    assertEquals(NetworkPriority.FAST_NETWORK_BPS - 1, startOn(C.NETWORK_TYPE_WIFI));
   }
 
   @Test
@@ -77,16 +85,16 @@ public final class SharedBandwidthMeterTest {
   @Test
   public void theSpeedIsKept_onlyOnceMeasuredForAWhile() throws InterruptedException {
     connect(ConnectivityManager.TYPE_WIFI);
-    keep(100_000_000);
+    keep(40_000_000);
     SharedBandwidthMeter.WifiSpeedKeeper keeper = new SharedBandwidthMeter.WifiSpeedKeeper(context);
 
-    keeper.keep(0, 0, 25_000_000);
-    assertEquals(100_000_000, keptSpeed());
+    keeper.keep(0, 0, 10_000_000);
+    assertEquals(40_000_000, keptSpeed());
 
     ShadowSystemClock.advanceBy(Duration.ofMillis(SharedBandwidthMeter.SAVE_INTERVAL_MS));
     // Nothing was loaded meanwhile: still the start.
-    keeper.keep(50, 1_000, 25_000_000);
-    assertEquals(100_000_000, keptSpeed());
+    keeper.keep(50, 1_000, 10_000_000);
+    assertEquals(40_000_000, keptSpeed());
 
     keeper.keep(50, 1_000_000, 80_000_000);
     keeper.keep(50, 1_000_000, 60_000_000);
@@ -110,9 +118,9 @@ public final class SharedBandwidthMeterTest {
   public void aDownloadThatStartsBeforeTheNetworkIsKnown_countsOnItToo() throws InterruptedException {
     connect(ConnectivityManager.TYPE_WIFI);
     NetworkTypeObserver.resetForTests();
-    keep(100_000_000);
+    keep(40_000_000);
 
-    assertEquals(25_000_000, ExactHlsSegmentDownloader.bitrateEstimate(context));
+    assertEquals(10_000_000, ExactHlsSegmentDownloader.bitrateEstimate(context));
   }
 
   private long keptSpeed() {

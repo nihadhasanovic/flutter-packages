@@ -57,14 +57,17 @@ final class SharedBandwidthMeter {
 
   /**
    * A quarter of the last speed on Wi-Fi: this one may be another, slower one, and a too large first
-   * segment keeps the cover up longer.
+   * segment keeps the cover up longer. Below {@link NetworkPriority#FAST_NETWORK_BPS}, whose rules
+   * let the neighbours load beside the video on screen: only a measurement turns them on.
    */
   private static long startBitrate(@NonNull Context context, int networkType) {
     Context app = context.getApplicationContext();
     if (networkType != C.NETWORK_TYPE_WIFI || app == null) return C.TIME_UNSET;
     long start =
         app.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).getLong(WIFI_BPS, 0) / 4;
-    return start >= MIN_START_BPS ? start : C.TIME_UNSET;
+    return start >= MIN_START_BPS
+        ? Math.min(start, NetworkPriority.FAST_NETWORK_BPS - 1)
+        : C.TIME_UNSET;
   }
 
   /** Keeps the speed on Wi-Fi for the next launch, now and then. */
