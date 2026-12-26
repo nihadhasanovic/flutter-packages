@@ -15,6 +15,7 @@
 #import <stdatomic.h>
 
 #import <SJMediaCacheServer/MCSAssetManager.h>
+#import <SJMediaCacheServer/MCSCacheManager.h>
 #import <SJMediaCacheServer/SJMediaCacheServer.h>
 
 os_log_t FVPVideoPipelineLog(void) {
@@ -71,6 +72,11 @@ static NSTimeInterval const FVPCacheMaxDiskAge = 7 * 24 * 60 * 60;
 /// The cache shrinks to keep at least this much free disk space on the device.
 static NSUInteger const FVPCacheReservedFreeDiskSpace = 512 * 1024 * 1024;
 
+/// How often SJMediaCacheServer checks the cache's size and age limits. Each check reads the
+/// attributes of every cached file, about 2.5 s of CPU on an iPhone 13 used for a day, and its
+/// default is every 30 s. Running out of space still trims at once.
+static NSTimeInterval const FVPCacheCheckInterval = 5 * 60;
+
 /// Prefetch (cache warming) tasks allowed to run at once. SJMediaCacheServer defaults to 1, which
 /// cannot keep a data window of 6-8 videos warm ahead of a user swiping every few seconds.
 static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
@@ -121,6 +127,7 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
       server.maxConcurrentPrefetchCount = FVPMaxConcurrentPrefetchCount;
       server.cacheMaxDiskAge = FVPCacheMaxDiskAge;
       server.cacheReservedFreeDiskSpace = FVPCacheReservedFreeDiskSpace;
+      MCSCacheManager.shared.checkInterval = FVPCacheCheckInterval;
       [self installVariantSelection];
       [self purgeCacheFromOlderVariantPolicyIfNeeded];
     });
