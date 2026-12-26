@@ -1,0 +1,588 @@
+// Copyright 2013 The Flutter Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+package io.flutter.plugins.videoplayer;
+
+import android.content.Context;
+import android.media.MediaFormat;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
+import androidx.media3.common.Format;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.common.VideoSize;
+import androidx.media3.common.util.Clock;
+import androidx.media3.common.util.UnstableApi;
+import androidx.media3.common.util.Util;
+import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DefaultDataSource;
+import androidx.media3.exoplayer.DefaultLoadControl;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.LoadControl;
+import androidx.media3.exoplayer.analytics.DefaultAnalyticsCollector;
+import androidx.media3.exoplayer.hls.HlsMediaSource;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.exoplayer.source.MediaSource;
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
+import androidx.media3.exoplayer.video.VideoFrameMetadataListener;
+import androidx.media3.extractor.DefaultExtractorsFactory;
+import io.flutter.view.TextureRegistry;
+import java.util.Map;
+
+/**
+ * One player of the {@link FeedPlayerPool} and the Flutter texture it draws into for its whole
+ * life. It has a playback thread of its own (a plain {@link ExoPlayer.Builder}), and is built like
+ * the plugin's per-video players: same renderers and frame pacing, load control, track selection
+ * and cache.
+ *
+ * <p>The surface is attached once and swapped only when Flutter replaces it: replacing a player's
+ * surface blocks the calling thread, here the UI thread. A new video is prepared without {@code
+ * stop()} in between, so the player keeps its decoder.
+ *
+ * <p>Every event carries the generation Dart gave the video, so Dart can drop events about a video
+ * the player no longer holds. The first frame of a video is reported only once a frame prepared
+ * after it reaches the surface: the texture shows the previous video until then.
+ */
+@UnstableApi
+final class PooledPlayer
+    implements Player.Listener, VideoFrameMetadataListener, TextureRegistry.SurfaceProducer.Callback {
+  /** Receives the player's events on the main thread. */
+  interface Events {
+    void onEvent(@NonNull Map<String, Object> event);
+  }
+
+  final int id;
+  private final ExoPlayer player;
+  private final TextureRegistry.SurfaceProducer surfaceProducer;
+  private final Events events;
+  private final Context context;
+  private final DefaultMediaSourceFactory mediaSources;
+  private final CustomAdaptiveTrackSelectionFactory trackSelections;
+  private final VpmAnalyticsListener vpm;
+  @Nullable private final RoleAwareLoadControl roleAwareLoadControl;
+  private final FeedPlayerPool.Options options;
+
+  private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+  /** Holds this player's reads while the user is not on it and is on a video short of buffer. */
+  private final HeldLoadGate heldLoads = new HeldLoadGate();
+
+  /** The user is on this video, which is not playing yet ({@link #focus}). Main thread. */
+  private boolean isFocused;
+
+  /** The generation of the prepared video. Main thread. */
+  private long generation = -1;
+
+  /**
+   * The generation whose frames the renderer is producing: set on the playback thread by a
+   * message sent right after {@code prepare()}, so it changes exactly between the last frame of
+   * the previous video and the first of this one.
+   */
+  private volatile long renderGeneration = -1;
+
+  /** The last generation reported as on the surface. Playback thread. */
+  private long reportedGeneration = -1;
+
+  /** Set when the surface was replaced: the next frame is reported as a first frame again. */
+  private volatile boolean surfaceReplaced;
+
+  private long preparedAtMs;
+
+  /** When play() was last called, for the "moving" event; 0 once it is sent. */
+  private volatile long playRequestedNs;
+
+  /** The last frame's presentation time. Playback thread. */
+  private long lastPresentationUs = C.TIME_UNSET;
+  private boolean isReady;
+  private boolean isStalled;
+  private boolean hasFirstFrame;
+  @Nullable private String fileName;
+  /** The video's `mixWithOthers` option: its sound never takes audio focus (chat videos). */
+  private boolean mixWithOthers;
+
+  /** Its video left the feed's window ({@link #park}). Main thread. */
+  private boolean isParked;
+
+  /** Stopped in the background with a video the feed counts as loaded. Main thread. */
+  private boolean isStoppedInBackground;
+
+  /** Stops the preload that went on for this player's video, if one did. Main thread. */
+  @Nullable private Runnable stopPreload;
+
+  PooledPlayer(
+      int id,
+      @NonNull Context context,
+      @NonNull TextureRegistry.SurfaceProducer surfaceProducer,
+      @NonNull FeedPlayerPool.Options options,
+      @NonNull Events events) {
+    this.id = id;
+    this.context = context;
+    this.surfaceProducer = surfaceProducer;
+    this.options = options;
+    this.events = events;
+    mediaSources = new DefaultMediaSourceFactory(context, new DefaultExtractorsFactory());
+    trackSelections =
+        new CustomAdaptiveTrackSelectionFactory(
+            "", null, options.loggerOptions, options.bufferOptions);
+    final int[] loadControlMs = VideoPlayer.resolveLoadControlMs(options.bufferOptions);
+    LoadControl loadControl =
+        new DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                loadControlMs[0],
+                loadControlMs[1],
+                Math.toIntExact(options.bufferOptions.bufferForPlaybackMs),
+                Math.toIntExact(options.bufferOptions.bufferForPlaybackAfterRebufferMs))
+            .build();
+    if (loadControlMs[2] > 0) {
+      roleAwareLoadControl = new RoleAwareLoadControl(loadControl, loadControlMs[2] * 1000L);
+      loadControl = roleAwareLoadControl;
+    } else {
+      roleAwareLoadControl = null;
+    }
+    // A plain builder: each pooled player gets its own playback thread, so a neighbour's new
+    // decoder is never created on the thread that paces the playing video.
+    player =
+        new ExoPlayer.Builder(
+                context,
+                PacedVideoFrames.renderersFactory(context),
+                mediaSources,
+                new DefaultTrackSelector(context, trackSelections),
+                loadControl,
+                SharedBandwidthMeter.get(context),
+                new DefaultAnalyticsCollector(Clock.DEFAULT))
+            .setUsePlatformDiagnostics(false)
+            .build();
+    PlaybackMetrics.attach(player);
+    vpm = new VpmAnalyticsListener("");
+    player.addAnalyticsListener(vpm);
+    player.addListener(this);
+    player.addVideoFrameMetadataListener(this);
+    player.setAudioAttributes(
+        new AudioAttributes.Builder().setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
+        /* handleAudioFocus= */ true);
+    NetworkPriority.register(player);
+    surfaceProducer.setCallback(this);
+    player.setVideoSurface(surfaceProducer.getSurface());
+  }
+
+  long textureId() {
+    return surfaceProducer.id();
+  }
+
+  /**
+   * Loads {@code url}, paused: the player decodes and shows its first frame at once. {@code
+   * bufferOptions} and {@code mixWithOthers} are the video's own, as a per-video player gets them.
+   * {@code stopPreload} stops the preload that goes on for this video, if any: called once the
+   * user leaves it.
+   */
+  void prepare(
+      @NonNull String url,
+      long generation,
+      @NonNull VideoPlayerBufferOptions bufferOptions,
+      boolean mixWithOthers,
+      @Nullable Runnable stopPreload) {
+    stopPreload();
+    this.stopPreload = stopPreload;
+    this.generation = generation;
+    this.mixWithOthers = mixWithOthers;
+    isParked = false;
+    isStoppedInBackground = false;
+    isReady = false;
+    isStalled = false;
+    hasFirstFrame = false;
+    preparedAtMs = SystemClock.elapsedRealtime();
+    Uri uri = Uri.parse(url);
+    fileName = uri.getLastPathSegment();
+    vpm.setFile(fileName == null ? "" : fileName);
+    if (Vpm.isEnabled()) Vpm.log("prepare id=" + fileName + " pool=" + id + " gen=" + generation);
+    player.setPlayWhenReady(false);
+    setFocused(false);
+    if (roleAwareLoadControl != null) {
+      roleAwareLoadControl.setLoadsUntilReady(true);
+    }
+    // The paused-player cap, the cache-aware track selection and the data source follow the video.
+    int preloadCapMs = VideoPlayer.resolveLoadControlMs(bufferOptions)[2];
+    if (roleAwareLoadControl != null && preloadCapMs > 0) {
+      roleAwareLoadControl.setPreloadBufferUs(preloadCapMs * 1000L);
+    }
+    CacheDataSourceFactory cache =
+        options.enableCache
+            ? new CacheDataSourceFactory(
+                context,
+                options.maxCacheBytes,
+                options.maxFileBytes,
+                options.cacheDirectory,
+                url,
+                options.loggerOptions,
+                options.httpHeaders)
+            : null;
+    trackSelections.setVideo(url, cache, bufferOptions);
+    heldLoads.nextVideo();
+    DataSource.Factory dataSources =
+        heldLoads.wrap(
+            cache != null ? cache : CountingDataSource.wrap(new DefaultDataSource.Factory(context)),
+            url);
+    MediaSource.Factory sources =
+        Util.inferContentType(uri) == C.CONTENT_TYPE_HLS
+            ? new HlsMediaSource.Factory(dataSources)
+                .setExtractorFactory(new SoundFormatFirst())
+                .setPlaylistParserFactory(new PlayedVariantFirst(context, cache, url))
+            : mediaSources.setDataSourceFactory(dataSources);
+    // No stop() in between: a player that goes straight to its next video keeps its decoder.
+    player.setMediaSource(sources.createMediaSource(MediaItem.fromUri(uri)));
+    player.prepare();
+    // After setMediaSource: a read of the video before, woken here, ends once the player let it go.
+    heldLoads.setHeld(false);
+    NetworkPriority.setLeft(player, false);
+    long marker = generation;
+    player
+        .createMessage((messageType, payload) -> renderGeneration = marker)
+        .setLooper(player.getPlaybackLooper())
+        .send();
+  }
+
+  void play() {
+    if (Vpm.isEnabled()) {
+      Vpm.log(
+          "play id=" + fileName + " pool=" + id + " frame=" + hasFirstFrame
+              + " state=" + player.getPlaybackState()
+              + " bufMs=" + player.getTotalBufferedDuration()
+              + " vol=" + player.getVolume());
+    }
+    playRequestedNs = System.nanoTime();
+    heldLoads.setHeld(false);
+    NetworkPriority.setLeft(player, false);
+    setFocused(false);
+    // Stopped in the background to free its decoder.
+    if (player.getPlaybackState() == Player.STATE_IDLE) {
+      player.prepare();
+    }
+    // Played to its end (not looping): plays again from the start, as video_player's play does.
+    if (player.getPlaybackState() == Player.STATE_ENDED) {
+      player.seekToDefaultPosition();
+    }
+    player.play();
+  }
+
+  void pause() {
+    if (Vpm.isEnabled()) Vpm.log("pause id=" + fileName + " pool=" + id);
+    // Played or focused, then paused: the user moved on from it.
+    if (player.getPlayWhenReady() || isFocused) {
+      leave();
+    }
+    setFocused(false);
+    player.pause();
+  }
+
+  /**
+   * The user is on this video, which is not ready to play yet (the app plays it once it is): its
+   * loads go first, as a playing video's do ({@link NetworkPriority}). Paused, it was one of
+   * several players sharing the network with the previous video's segment, and showed its cover
+   * meanwhile. Play, pause, park, prepare and stop end it.
+   */
+  void focus() {
+    if (Vpm.isEnabled()) Vpm.log("focus id=" + fileName + " pool=" + id);
+    heldLoads.setHeld(false);
+    NetworkPriority.setLeft(player, false);
+    setFocused(true);
+    prepareStoppedInBackground();
+  }
+
+  /** The user is not on this video: it loads only while the one they are on has enough buffer. */
+  private void hold() {
+    heldLoads.setHeld(true);
+    if (roleAwareLoadControl != null) {
+      roleAwareLoadControl.setLoadsUntilReady(false);
+    }
+  }
+
+  /** The user moved on from this video: its download closes until they come back to it. */
+  private void leave() {
+    stopPreload();
+    heldLoads.leave();
+    NetworkPriority.setLeft(player, true);
+    if (roleAwareLoadControl != null) {
+      roleAwareLoadControl.setLoadsUntilReady(false);
+    }
+  }
+
+  private void stopPreload() {
+    if (stopPreload == null) return;
+    stopPreload.run();
+    stopPreload = null;
+  }
+
+  private void setFocused(boolean focused) {
+    if (isFocused == focused) return;
+    isFocused = focused;
+    if (roleAwareLoadControl != null) {
+      roleAwareLoadControl.setFocused(focused);
+    }
+    NetworkPriority.setFocused(player, focused);
+  }
+
+  /**
+   * The player's video left the feed's window: it pauses and loads no more of it, as a disposed
+   * player stops, but keeps its decoder for the next video. The next prepare sets the cap again.
+   */
+  void park() {
+    leave();
+    isParked = true;
+    isStoppedInBackground = false;
+    setFocused(false);
+    player.pause();
+    if (roleAwareLoadControl != null) {
+      roleAwareLoadControl.setPreloadBufferUs(0);
+    }
+  }
+
+  void seekTo(long positionMs) {
+    player.seekTo(positionMs);
+  }
+
+  void setVolume(double volume) {
+    float clamped = (float) Math.max(0.0, Math.min(1.0, volume));
+    player.setVolume(clamped);
+    // Muted video never takes audio focus, so it does not stop the user's music; unmuting takes it,
+    // unless the video mixes with other sound, as a per-video player with mixWithOthers does.
+    player.setAudioAttributes(
+        player.getAudioAttributes(), /* handleAudioFocus= */ clamped > 0 && !mixWithOthers);
+  }
+
+  void setLooping(boolean looping) {
+    player.setRepeatMode(looping ? Player.REPEAT_MODE_ALL : Player.REPEAT_MODE_OFF);
+  }
+
+  long[] position() {
+    return new long[] {player.getCurrentPosition(), player.getBufferedPosition()};
+  }
+
+  boolean hasFirstFrame() {
+    return hasFirstFrame;
+  }
+
+  /** Playing with its sound on: pausing it stops the sound. */
+  boolean isPlayingWithSound() {
+    return player.getPlayWhenReady() && player.getVolume() > 0;
+  }
+
+  /** Frees the decoder and the buffered video, as in the background. The next play prepares again. */
+  void stop() {
+    stopPreload();
+    isStoppedInBackground = false;
+    setFocused(false);
+    player.stop();
+    heldLoads.endVideo();
+  }
+
+  /**
+   * {@link #stop} while the app is in the background. The feed still counts the video as loaded:
+   * swiped to after the return, it stood on its frame until its player had started again.
+   */
+  void stopInBackground() {
+    int state = player.getPlaybackState();
+    // Stopped already by an earlier trim, it still loads again.
+    boolean loadsAgain =
+        isStoppedInBackground
+            || (!isParked && (state == Player.STATE_BUFFERING || state == Player.STATE_READY));
+    stop();
+    isStoppedInBackground = loadsAgain;
+  }
+
+  /** Loads the video {@link #stopInBackground} stopped again, paused where it was. */
+  void prepareStoppedInBackground() {
+    if (!isStoppedInBackground) return;
+    isStoppedInBackground = false;
+    if (player.getPlaybackState() == Player.STATE_IDLE) player.prepare();
+  }
+
+  void release() {
+    stopPreload();
+    NetworkPriority.unregister(player);
+    player.release();
+    heldLoads.endVideo();
+    surfaceProducer.release();
+  }
+
+  // --- Player.Listener (main thread) ---
+
+  @Override
+  public void onPlaybackStateChanged(int playbackState) {
+    if (playbackState == Player.STATE_READY) {
+      reportReady();
+      // A video ahead plays at once on landing: the rest of its segment can wait. Held from its first
+      // frame, which can come before its sound, it had to load that sound after the landing.
+      if (!player.getPlayWhenReady() && !isFocused) {
+        hold();
+      }
+    }
+    if (playbackState == Player.STATE_ENDED) {
+      // Not looping, the video played to its end: the texture players' "completed".
+      if (Vpm.isEnabled()) Vpm.log("completed id=" + fileName + " pool=" + id);
+      events.onEvent(event("completed"));
+    }
+    if (playbackState == Player.STATE_BUFFERING && hasFirstFrame && player.getPlayWhenReady()) {
+      isStalled = true;
+      if (Vpm.isEnabled()) Vpm.log("stall start id=" + fileName + " pool=" + id);
+      Map<String, Object> event = event("buffering");
+      event.put("value", true);
+      events.onEvent(event);
+    } else if (playbackState == Player.STATE_READY && isStalled) {
+      isStalled = false;
+      if (Vpm.isEnabled()) Vpm.log("stall end id=" + fileName + " pool=" + id);
+      Map<String, Object> event = event("buffering");
+      event.put("value", false);
+      events.onEvent(event);
+    }
+  }
+
+  /** The app may show the video and play it. */
+  private void reportReady() {
+    if (isReady) return;
+    isReady = true;
+    // As the plugin's texture players report it (TextureExoPlayerEventListener.sendInitialized).
+    Map<String, Object> event = event("ready");
+    event.put("durationMs", player.getDuration());
+    VideoSize size = player.getVideoSize();
+    // The display width: a video of non-square pixels is stored narrower or wider.
+    float pixelRatio = size.pixelWidthHeightRatio;
+    event.put(
+        "width",
+        size.width == 0 || pixelRatio <= 0 ? size.width : Math.max(1, Math.round(size.width * pixelRatio)));
+    event.put("height", size.height);
+    Format format = player.getVideoFormat();
+    int rotation = 0;
+    if (size.width != 0 && size.height != 0 && !surfaceProducer.handlesCropAndRotation() && format != null) {
+      rotation = format.rotationDegrees % 90 == 0 ? format.rotationDegrees : 0;
+    }
+    event.put("rotation", rotation);
+    events.onEvent(event);
+  }
+
+  /**
+   * A video whose first frame shows is ready too, before enough of it is buffered to play: landed
+   * on, it showed its cover until the rest had come. Played, it moves by itself once it can.
+   */
+  private void reportReadyAtFirstFrame() {
+    if (hasFirstFrame
+        && player.getDuration() != C.TIME_UNSET
+        && !player.getVideoSize().equals(VideoSize.UNKNOWN)) {
+      reportReady();
+    }
+  }
+
+  // The size of a video's first frame can come just after the frame.
+  @Override
+  public void onVideoSizeChanged(@NonNull VideoSize videoSize) {
+    reportReadyAtFirstFrame();
+  }
+
+  @Override
+  public void onIsPlayingChanged(boolean isPlaying) {
+    if (Vpm.isEnabled()) {
+      Vpm.log(
+          "isPlaying=" + isPlaying + " id=" + fileName + " pool=" + id
+              + " state=" + player.getPlaybackState()
+              + " playWhenReady=" + player.getPlayWhenReady()
+              + " suppressed=" + player.getPlaybackSuppressionReason());
+    }
+  }
+
+  @Override
+  public void onPlayerError(@NonNull PlaybackException error) {
+    if (Vpm.isEnabled()) {
+      Vpm.log(
+          "error code=" + error.errorCode + " msg=" + error.getMessage() + " id=" + fileName + " pool=" + id);
+    }
+    Map<String, Object> event = event("error");
+    event.put("message", error.getErrorCodeName() + ": " + error.getMessage());
+    events.onEvent(event);
+  }
+
+  private Map<String, Object> event(String type) {
+    Map<String, Object> event = new java.util.HashMap<>();
+    event.put("player", id);
+    event.put("generation", generation);
+    event.put("type", type);
+    return event;
+  }
+
+  // --- VideoFrameMetadataListener (playback thread) ---
+
+  @Override
+  public void onVideoFrameAboutToBeRendered(
+      long presentationTimeUs,
+      long releaseTimeNs,
+      @NonNull Format format,
+      @Nullable MediaFormat mediaFormat) {
+    long playNs = playRequestedNs;
+    boolean isNewFrame = presentationTimeUs != lastPresentationUs;
+    lastPresentationUs = presentationTimeUs;
+    if (playNs != 0 && isNewFrame) {
+      // The first new frame released after play (a paused player only draws its frame again, as
+      // on a new surface): the video moves when it reaches the surface.
+      playRequestedNs = 0;
+      if (Vpm.isEnabled()) {
+        long onSurfaceNs = releaseTimeNs - PacedVideoFrames.frameLatencyNs();
+        Vpm.log("moving id=" + fileName + " pool=" + id + " sincePlayMs=" + (onSurfaceNs - playNs) / 1_000_000);
+      }
+      // The app holds the other players' loads until the video asked to play moves: a player
+      // making its decoders meanwhile delayed it (play to moving p50/p90 113/210 ms against
+      // 81/111 ms, Xiaomi 13 Lite).
+      long movedGeneration = renderGeneration;
+      if (movedGeneration >= 0) {
+        mainHandler.post(
+            () -> {
+              Map<String, Object> event = event("moving");
+              event.put("generation", movedGeneration);
+              events.onEvent(event);
+            });
+      }
+    }
+    long shown = renderGeneration;
+    if (shown < 0 || (shown == reportedGeneration && !surfaceReplaced)) return;
+    reportedGeneration = shown;
+    surfaceReplaced = false;
+    // The pacing hands the frame to the surface one frame latency before its release time.
+    long onSurfaceNs = releaseTimeNs - PacedVideoFrames.frameLatencyNs();
+    long delayMs = Math.max(0, (onSurfaceNs - System.nanoTime() + 999_999) / 1_000_000);
+    mainHandler.postDelayed(() -> onFirstFrameOnSurface(shown), delayMs);
+  }
+
+  private void onFirstFrameOnSurface(long shownGeneration) {
+    if (shownGeneration != generation) return;
+    hasFirstFrame = true;
+    if (Vpm.isEnabled()) {
+      Vpm.log(
+          "firstFrame id=" + fileName + " sinceCreateMs=" + (SystemClock.elapsedRealtime() - preparedAtMs)
+              + " pool=" + id);
+    }
+    reportReadyAtFirstFrame();
+    events.onEvent(event("firstFrame"));
+  }
+
+  // --- SurfaceProducer.Callback (main thread) ---
+
+  @Override
+  public void onSurfaceAvailable() {
+    surfaceReplaced = true;
+    player.setVideoSurface(surfaceProducer.getSurface());
+  }
+
+  @Override
+  public void onSurfaceCleanup() {
+    // The new surface shows nothing until the next frame: Dart puts the poster back meanwhile.
+    surfaceReplaced = true;
+    hasFirstFrame = false;
+    player.setVideoSurface(null);
+    events.onEvent(event("surfaceLost"));
+  }
+}

@@ -30,6 +30,24 @@ public final class CachedSegmentIndexTest {
   }
 
   @Test
+  public void parsesSegmentPaths() {
+    assertArrayEquals(
+        new String[] {ID, "720", "00003"},
+        CachedSegmentIndex.parseSegmentFileName("/clips/a/" + ID + "_720_00003.ts"));
+    // The video id of a segment in its rendition's folder is the folder above it, the same id
+    // as its master playlist's (<id>/<id>.m3u8).
+    assertArrayEquals(
+        new String[] {ID, "540", "00001"},
+        CachedSegmentIndex.parseSegmentFileName("/clips/a/" + ID + "/540p/00001.ts"));
+    assertEquals(
+        ID,
+        CachedSegmentIndex.videoIdFromAssetUrl(
+            "https://cdn.example.com/clips/a/" + ID + "/" + ID + ".m3u8"));
+    assertNull(CachedSegmentIndex.parseSegmentFileName("/clips/a/" + ID + "/top/00001.ts"));
+    assertNull(CachedSegmentIndex.parseSegmentFileName("/clips/a/" + ID + "/540p/index.m3u8"));
+  }
+
+  @Test
   public void extractsVideoIdFromAssetUrl() {
     assertEquals(
         ID, CachedSegmentIndex.videoIdFromAssetUrl("https://cdn.example.com/a/" + ID + "_720.m3u8"));

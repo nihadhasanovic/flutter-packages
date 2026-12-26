@@ -35,23 +35,13 @@ import android.util.Log;
 import androidx.annotation.OptIn;
 import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.util.Clock;
-import androidx.media3.common.util.Util;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
-import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.LoadControl;
 import androidx.media3.exoplayer.analytics.DefaultAnalyticsCollector;
-import androidx.media3.exoplayer.dash.DashMediaSource;
-import androidx.media3.exoplayer.dash.DefaultDashChunkSource;
-import androidx.media3.exoplayer.hls.HlsMediaSource;
-import androidx.media3.exoplayer.smoothstreaming.DefaultSsChunkSource;
-import androidx.media3.exoplayer.smoothstreaming.SsMediaSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
-import androidx.media3.exoplayer.source.MediaSource;
-import androidx.media3.exoplayer.source.ProgressiveMediaSource;
-import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 import androidx.media3.extractor.DefaultExtractorsFactory;
 
 import java.util.Map;
@@ -149,19 +139,19 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
                     asset.assetUrl, cacheDataSourceFactory, loggerOptions, videoPlayerBufferOptions));
 
     ExoPlayer exoPlayer = new ExoPlayer.Builder(context,
-            new DefaultRenderersFactory(context),
+            PacedVideoFrames.renderersFactory(context),
             mediaSourceFactory,
             trackSelector,
             loadControl,
-            DefaultBandwidthMeter.getSingletonInstance(context),
+            SharedBandwidthMeter.get(context),
             new DefaultAnalyticsCollector(Clock.DEFAULT)
-    ).build();
+    )
+        // Only the OS's media metrics read these reports, and building them for every player
+        // event took ~2% of the main thread while scrolling. Playback is unchanged: the codec
+        // and audio session id is still set.
+        .setUsePlatformDiagnostics(false)
+        .build();
     PlaybackMetrics.attach(exoPlayer);
-
-    if (httpVideoAsset != null) {
-      MediaSource mediaSource = buildMediaSource(uri, dataSourceFactory, httpVideoAsset.streamingFormat);
-      exoPlayer.setMediaSource(mediaSource);
-    }
 
     return exoPlayer;
   }
@@ -208,53 +198,6 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
 
     if (httpHeadersNotEmpty) {
       httpDataSourceFactory.setDefaultRequestProperties(httpHeaders);
-    }
-  }
-
-  @OptIn(markerClass = UnstableApi.class)
-  private static MediaSource buildMediaSource(
-          Uri uri, DataSource.Factory mediaDataSourceFactory, VideoAsset.StreamingFormat streamingFormat) {
-    int type;
-    if (streamingFormat == null) {
-      type = Util.inferContentType(uri);
-    } else {
-      switch (streamingFormat) {
-        case SMOOTH:
-          type = C.CONTENT_TYPE_SS;
-          break;
-        case DYNAMIC_ADAPTIVE:
-          type = C.CONTENT_TYPE_DASH;
-          break;
-        case HTTP_LIVE:
-          type = C.CONTENT_TYPE_HLS;
-          break;
-        case UNKNOWN:
-          type = C.CONTENT_TYPE_OTHER;
-          break;
-        default:
-          type = -1;
-          break;
-      }
-    }
-    switch (type) {
-      case C.CONTENT_TYPE_SS:
-        return new SsMediaSource.Factory(
-                new DefaultSsChunkSource.Factory(mediaDataSourceFactory), mediaDataSourceFactory)
-                .createMediaSource(MediaItem.fromUri(uri));
-      case C.CONTENT_TYPE_DASH:
-        return new DashMediaSource.Factory(
-                new DefaultDashChunkSource.Factory(mediaDataSourceFactory), mediaDataSourceFactory)
-                .createMediaSource(MediaItem.fromUri(uri));
-      case C.CONTENT_TYPE_HLS:
-        return new HlsMediaSource.Factory(mediaDataSourceFactory)
-                .createMediaSource(MediaItem.fromUri(uri));
-      case C.CONTENT_TYPE_OTHER:
-        return new ProgressiveMediaSource.Factory(mediaDataSourceFactory)
-                .createMediaSource(MediaItem.fromUri(uri));
-      default:
-      {
-        throw new IllegalStateException("Unsupported type: " + type);
-      }
     }
   }
 
@@ -354,6 +297,13 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
 
   @Override
   public void play() {
+    if (Vpm.isEnabled() && exoPlayerEventListener != null) {
+      Vpm.log(
+          "play id="
+              + exoPlayerEventListener.currentFileName()
+              + " pool=-1 frame="
+              + exoPlayerEventListener.hasRenderedFirstFrame());
+    }
     exoPlayer.play();
   }
 
@@ -447,6 +397,9 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
   public void selectAudioTrack(long groupIndex, long trackIndex) {
     if (trackSelector == null) {
       throw new IllegalStateException("Cannot select audio track: track selector is null");
+    }
+    if (exoPlayerEventListener != null) {
+      exoPlayerEventListener.reportTrackChanges();
     }
 
     // Get current tracks
@@ -550,6 +503,9 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
   public void selectVideoTrack(long groupIndex, long trackIndex) {
     if (trackSelector == null) {
       throw new IllegalStateException("Cannot select video track: track selector is null");
+    }
+    if (exoPlayerEventListener != null) {
+      exoPlayerEventListener.reportTrackChanges();
     }
 
     // Get current tracks
@@ -677,7 +633,16 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
         trackSelector.buildUponParameters().setOverrideForType(override).build());
   }
 
-  public void dispose() {
+  /**
+   * The first half of {@link #dispose()}: detaches the player from Dart and stops it.
+   *
+   * <p>stop() tears the decoders down on the playback thread without waiting for it, which
+   * release() otherwise waits for on the calling thread.
+   */
+  public void stopForDispose() {
+    if (isDisposed) {
+      return;
+    }
     isDisposed = true;
     mainHandler.removeCallbacksAndMessages(null);
     if (disposeHandler != null) {
@@ -688,6 +653,11 @@ public abstract class VideoPlayer implements VideoPlayerInstanceApi {
       exoPlayerEventListener = null;
     }
     NetworkPriority.unregister(exoPlayer);
+    exoPlayer.stop();
+  }
+
+  public void dispose() {
+    stopForDispose();
     exoPlayer.release();
   }
 }

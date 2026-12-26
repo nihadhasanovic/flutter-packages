@@ -226,6 +226,7 @@ public final class TextureVideoPlayerTest {
             mockConstruction(
                 ExoPlayer.Builder.class,
                 (mock, context) -> {
+                  when(mock.setUsePlatformDiagnostics(anyBoolean())).thenReturn(mock);
                   when(mock.build()).thenReturn(mockExoPlayer);
                 })) {
 

@@ -37,6 +37,8 @@ public final class RoleAwareLoadControlTest {
   @After
   public void tearDown() {
     NetworkPriority.setForegroundStarvedForTest(false);
+    NetworkPriority.setFastNetworkForTest(false);
+    NetworkPriority.setNeighbourNotReadyForTest(false);
   }
 
   private static LoadControl.Parameters params(boolean playWhenReady, long bufferedUs) {
@@ -64,6 +66,44 @@ public final class RoleAwareLoadControlTest {
   }
 
   @Test
+  public void aPausedPlayerLoadsTowardItsStartWhileThePlayingOneIsStarved() {
+    LoadControl.Parameters paused = params(false, 0);
+    when(delegate.shouldContinueLoading(paused)).thenReturn(true);
+    NetworkPriority.setForegroundStarvedForTest(true);
+    assertFalse(loadControl.shouldContinueLoading(paused));
+
+    loadControl.setLoadsUntilReady(true);
+    assertTrue(loadControl.shouldContinueLoading(paused));
+    // Still capped.
+    LoadControl.Parameters atCap = params(false, PRELOAD_BUFFER_US);
+    when(delegate.shouldContinueLoading(atCap)).thenReturn(true);
+    assertFalse(loadControl.shouldContinueLoading(atCap));
+
+    loadControl.setLoadsUntilReady(false);
+    assertFalse(loadControl.shouldContinueLoading(paused));
+  }
+
+  @Test
+  public void aFocusedPausedPlayerLoadsAsAPlayingOne() {
+    // Past the paused cap, and while the playing video is short of buffer.
+    LoadControl.Parameters aboveCap = params(false, PRELOAD_BUFFER_US + 1);
+    when(delegate.shouldContinueLoading(aboveCap)).thenReturn(true);
+    NetworkPriority.setForegroundStarvedForTest(true);
+    assertFalse(loadControl.shouldContinueLoading(aboveCap));
+
+    loadControl.setFocused(true);
+    assertTrue(loadControl.shouldContinueLoading(aboveCap));
+    // The playing target still applies.
+    LoadControl.Parameters full =
+        params(false, RoleAwareLoadControl.PLAYING_START_BUFFER_US);
+    when(delegate.shouldContinueLoading(full)).thenReturn(true);
+    assertFalse(loadControl.shouldContinueLoading(full));
+
+    loadControl.setFocused(false);
+    assertFalse(loadControl.shouldContinueLoading(aboveCap));
+  }
+
+  @Test
   public void pausedAtOrAboveCapStopsLoadingWithoutAskingDelegate() {
     LoadControl.Parameters above = params(false, PRELOAD_BUFFER_US + 1);
     LoadControl.Parameters atCap = params(false, PRELOAD_BUFFER_US);
@@ -73,6 +113,17 @@ public final class RoleAwareLoadControlTest {
     assertFalse(loadControl.shouldContinueLoading(above));
     assertFalse(loadControl.shouldContinueLoading(atCap));
     verify(delegate, never()).shouldContinueLoading(above);
+  }
+
+  @Test
+  public void aPooledPlayerTakesTheCapOfTheVideoItLoads() {
+    LoadControl.Parameters between = params(false, PRELOAD_BUFFER_US + 500_000);
+    when(delegate.shouldContinueLoading(between)).thenReturn(true);
+    assertFalse(loadControl.shouldContinueLoading(between));
+
+    loadControl.setPreloadBufferUs(PRELOAD_BUFFER_US + 1_000_000);
+
+    assertTrue(loadControl.shouldContinueLoading(between));
   }
 
   @Test
@@ -102,6 +153,21 @@ public final class RoleAwareLoadControlTest {
     when(delegate.shouldContinueLoading(playing)).thenReturn(true);
     NetworkPriority.setForegroundStarvedForTest(true);
     assertTrue(loadControl.shouldContinueLoading(playing));
+  }
+
+  @Test
+  public void playingStopsForANeighbourNotReadyOnAFastNetwork() {
+    LoadControl.Parameters playing = params(true, 2_000_000L);
+    when(delegate.shouldContinueLoading(playing)).thenReturn(true);
+    NetworkPriority.setFastNetworkForTest(true);
+    assertTrue(loadControl.shouldContinueLoading(playing));
+
+    NetworkPriority.setNeighbourNotReadyForTest(true);
+    assertFalse(loadControl.shouldContinueLoading(playing));
+
+    LoadControl.Parameters short_ = params(true, 500_000L);
+    when(delegate.shouldContinueLoading(short_)).thenReturn(true);
+    assertTrue(loadControl.shouldContinueLoading(short_));
   }
 
   @Test

@@ -258,9 +258,19 @@ class AndroidVideoPlayer extends VideoPlayerPlatform {
         : null;
   }
 
+  // The last values sent. The native side only stores them for the next
+  // player, and video_player sends both before every player it creates: an
+  // unchanged one was only a main-thread round trip delaying the creation.
+  bool? _mixWithOthers;
+  CacheOptionsMessage? _cacheOptions;
+
   @override
-  Future<void> setMixWithOthers(bool mixWithOthers) {
-    return _api.setMixWithOthers(mixWithOthers);
+  Future<void> setMixWithOthers(bool mixWithOthers) async {
+    if (mixWithOthers == _mixWithOthers) {
+      return;
+    }
+    _mixWithOthers = mixWithOthers;
+    await _api.setMixWithOthers(mixWithOthers);
   }
 
   @override
@@ -278,15 +288,18 @@ class AndroidVideoPlayer extends VideoPlayerPlatform {
   }
 
   @override
-  Future<void> setCacheOptions(VideoPlayerCacheOptions options) {
-    return _api.setCacheOptions(
-      CacheOptionsMessage(
-        enableCache: options.enableCache,
-        cacheDirectory: options.cacheDirectory,
-        maxCacheBytes: options.maxCacheBytes,
-        maxFileBytes: options.maxFileBytes,
-      ),
+  Future<void> setCacheOptions(VideoPlayerCacheOptions options) async {
+    final message = CacheOptionsMessage(
+      enableCache: options.enableCache,
+      cacheDirectory: options.cacheDirectory,
+      maxCacheBytes: options.maxCacheBytes,
+      maxFileBytes: options.maxFileBytes,
     );
+    if (message == _cacheOptions) {
+      return;
+    }
+    _cacheOptions = message;
+    await _api.setCacheOptions(message);
   }
 
   @override
@@ -421,24 +434,50 @@ class _PlayerInstance {
 
   final VideoPlayerViewState viewState;
 
-  Future<void> setLooping(bool looping) {
-    return _api.setLooping(looping);
+  // The last values sent, starting at a new ExoPlayer's own. ExoPlayer ignores
+  // a value it already has, so resending one was only a main-thread round
+  // trip. Updated before sending: the native side applies them in send order.
+  // play() is always sent, since ExoPlayer pauses itself on audio focus loss.
+  bool _isLooping = false;
+  bool _isPlayRequested = false;
+  double _volume = 1.0;
+  double _playbackSpeed = 1.0;
+
+  Future<void> setLooping(bool looping) async {
+    if (looping == _isLooping) {
+      return;
+    }
+    _isLooping = looping;
+    await _api.setLooping(looping);
   }
 
   Future<void> play() {
+    _isPlayRequested = true;
     return _api.play();
   }
 
-  Future<void> pause() {
-    return _api.pause();
+  Future<void> pause() async {
+    if (!_isPlayRequested) {
+      return;
+    }
+    _isPlayRequested = false;
+    await _api.pause();
   }
 
-  Future<void> setVolume(double volume) {
-    return _api.setVolume(volume);
+  Future<void> setVolume(double volume) async {
+    if (volume == _volume) {
+      return;
+    }
+    _volume = volume;
+    await _api.setVolume(volume);
   }
 
-  Future<void> setPlaybackSpeed(double speed) {
-    return _api.setPlaybackSpeed(speed);
+  Future<void> setPlaybackSpeed(double speed) async {
+    if (speed == _playbackSpeed) {
+      return;
+    }
+    _playbackSpeed = speed;
+    await _api.setPlaybackSpeed(speed);
   }
 
   Future<void> seekTo(Duration position) {

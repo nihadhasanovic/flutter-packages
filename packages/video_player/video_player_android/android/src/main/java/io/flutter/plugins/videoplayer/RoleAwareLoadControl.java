@@ -20,7 +20,8 @@ import androidx.media3.exoplayer.upstream.Allocator;
  * play, loading is delegated and the larger playing limits apply, with a target that grows with
  * the position played (see {@link #PLAYING_START_BUFFER_US}).
  *
- * <p>A paused player also stops loading while the playing one is short of buffer (see {@link
+ * <p>A paused player also stops loading while the playing one is short of buffer, and on a fast
+ * network the playing one stops while a paused one has not reached its first frame (see {@link
  * NetworkPriority}).
  *
  * <p>Only the non-deprecated {@link LoadControl} methods are forwarded; the deprecated overloads
@@ -29,11 +30,29 @@ import androidx.media3.exoplayer.upstream.Allocator;
 @UnstableApi
 final class RoleAwareLoadControl implements LoadControl {
   private final LoadControl delegate;
-  private final long preloadBufferUs;
+  // A pooled player's cap follows the video it holds (setPreloadBufferUs); read on its playback
+  // thread.
+  private volatile long preloadBufferUs;
+  // The paused player the user is on (PooledPlayer.focus) loads as a playing one.
+  private volatile boolean focused;
+  // A paused pooled player still loading toward its start: its first frame shows on landing.
+  private volatile boolean loadsUntilReady;
 
   RoleAwareLoadControl(@NonNull LoadControl delegate, long preloadBufferUs) {
     this.delegate = delegate;
     this.preloadBufferUs = preloadBufferUs;
+  }
+
+  void setPreloadBufferUs(long preloadBufferUs) {
+    this.preloadBufferUs = preloadBufferUs;
+  }
+
+  void setFocused(boolean focused) {
+    this.focused = focused;
+  }
+
+  void setLoadsUntilReady(boolean loadsUntilReady) {
+    this.loadsUntilReady = loadsUntilReady;
   }
 
   /**
@@ -45,16 +64,18 @@ final class RoleAwareLoadControl implements LoadControl {
 
   @Override
   public boolean shouldContinueLoading(Parameters parameters) {
-    if (!parameters.playWhenReady) {
+    if (!parameters.playWhenReady && !focused) {
       if (parameters.bufferedDurationUs >= preloadBufferUs) {
         return false;
       }
-      // The video on screen is short of buffer: leave it the bandwidth.
-      if (NetworkPriority.isForegroundStarved()) {
+      // The video on screen is short of buffer: leave it the bandwidth, once this one can start.
+      if (NetworkPriority.isForegroundStarved() && !loadsUntilReady) {
         return false;
       }
     } else if (parameters.bufferedDurationUs
         >= playingBufferTargetUs(parameters.playbackPositionUs, preloadBufferUs)) {
+      return false;
+    } else if (NetworkPriority.shouldPlayingYield(parameters.bufferedDurationUs)) {
       return false;
     }
     return delegate.shouldContinueLoading(parameters);

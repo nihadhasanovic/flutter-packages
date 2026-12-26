@@ -5,6 +5,7 @@
 package io.flutter.plugins.videoplayer;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
 import android.net.Uri;
 import android.os.SystemClock;
 
@@ -12,6 +13,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.C;
+import androidx.media3.common.util.NetworkTypeObserver;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.common.util.UriUtil;
 import androidx.media3.datasource.DataSpec;
@@ -61,8 +63,13 @@ final class ExactHlsSegmentDownloader implements Downloader {
   private final Uri playlistUri;
   private final int segmentCount;
 
+  private volatile boolean started;
   private volatile boolean canceled;
+  private volatile boolean handedOff;
   @Nullable private volatile CacheWriter currentWriter;
+  @Nullable private Runnable onPlaylistsCached;
+  /** Wakes a download waiting for the players when it is canceled or handed off. */
+  private final Object waitSignal = new Object();
 
   ExactHlsSegmentDownloader(
       Context context,
@@ -80,6 +87,7 @@ final class ExactHlsSegmentDownloader implements Downloader {
     if (canceled) {
       return;
     }
+    started = true;
     final long startMs = SystemClock.elapsedRealtime();
     final boolean vpm = Vpm.isEnabled();
     try {
@@ -90,7 +98,8 @@ final class ExactHlsSegmentDownloader implements Downloader {
             "prefetch end file=" + playlistUri.getLastPathSegment()
                 + " ms=" + (SystemClock.elapsedRealtime() - startMs)
                 + " yielded=" + yieldedMs
-                + " canceled=" + (canceled ? 1 : 0));
+                + " canceled=" + (canceled ? 1 : 0)
+                + " handedOff=" + (handedOff ? 1 : 0));
       }
     }
   }
@@ -105,13 +114,14 @@ final class ExactHlsSegmentDownloader implements Downloader {
     List<DataSpec> dataSpecs = new ArrayList<>();
     dataSpecs.add(getCompressibleDataSpec(playlistUri));
 
+    List<DataSpec> otherPlaylists = new ArrayList<>();
     HlsMediaPlaylist mediaPlaylist;
     if (playlist instanceof HlsMultivariantPlaylist) {
       // Cache the variant ABR is most likely to pick at playback time: the highest-bitrate
       // variant that fits the current bandwidth estimate, else the lowest one. The segments
       // are recorded in CachedSegmentIndex below, so playback's ABR prefers them.
       List<HlsMultivariantPlaylist.Variant> variants = ((HlsMultivariantPlaylist) playlist).variants;
-      long estimate = DefaultBandwidthMeter.getSingletonInstance(context).getBitrateEstimate();
+      long estimate = bitrateEstimate(context);
       int[] bitrates = new int[variants.size()];
       for (int i = 0; i < bitrates.length; i++) {
         bitrates[i] = variants.get(i).format.bitrate;
@@ -130,6 +140,12 @@ final class ExactHlsSegmentDownloader implements Downloader {
                 + " segs=" + segmentCount);
       }
       dataSpecs.add(getCompressibleDataSpec(mediaPlaylistUri));
+      // ABR may pick another variant at playback time: cache them all, or a start with its
+      // segments on disk still waits for the network. Last, as the player loads the chosen one's
+      // first (PlayedVariantFirst).
+      otherPlaylists =
+          otherMediaPlaylistSpecs(
+              ((HlsMultivariantPlaylist) playlist).mediaPlaylistUrls, mediaPlaylistUri);
       mediaPlaylist =
           (HlsMediaPlaylist)
               ParsingLoadable.load(
@@ -141,6 +157,10 @@ final class ExactHlsSegmentDownloader implements Downloader {
             "prefetch start file=" + playlistUri.getLastPathSegment()
                 + " variant=media bps=-1 est=-1 segs=" + segmentCount);
       }
+    }
+
+    if (onPlaylistsCached != null) {
+      onPlaylistsCached.run();
     }
 
     List<HlsMediaPlaylist.Segment> hlsSegments = mediaPlaylist.segments;
@@ -156,6 +176,7 @@ final class ExactHlsSegmentDownloader implements Downloader {
       }
       addSegmentDataSpec(mediaPlaylist.baseUri, segment, seenEncryptionKeyUris, dataSpecs);
     }
+    dataSpecs.addAll(otherPlaylists);
 
     // Pauses between reads while the video on screen is short of buffer (see NetworkPriority).
     // Holding off reading also holds off the download, as the socket's receive window fills.
@@ -178,7 +199,7 @@ final class ExactHlsSegmentDownloader implements Downloader {
       // ABR at playback time knows this variant's segments are available.
       String fileName = dataSpec.uri.getLastPathSegment();
       if (fileName != null && fileName.endsWith(".ts")) {
-        CachedSegmentIndex.record(context, fileName);
+        CachedSegmentIndex.record(context, dataSpec.uri.getPath());
       }
     }
   }
@@ -186,9 +207,26 @@ final class ExactHlsSegmentDownloader implements Downloader {
   /** Total time this download waited for the video on screen, for the VPM log. */
   private long yieldedMs;
 
-  private void waitForPlayers() {
+  @VisibleForTesting
+  void waitForPlayers() {
     try {
-      long waited = NetworkPriority.awaitPlayers(() -> canceled);
+      long waited =
+          NetworkPriority.awaitPlayers(
+              new NetworkPriority.Canceled() {
+                @Override
+                public boolean isCanceled() {
+                  return canceled || handedOff;
+                }
+
+                @Override
+                public void pause(long ms) throws InterruptedException {
+                  synchronized (waitSignal) {
+                    if (!canceled && !handedOff) {
+                      waitSignal.wait(ms);
+                    }
+                  }
+                }
+              });
       if (waited > 0) {
         yieldedMs += waited;
       }
@@ -204,6 +242,55 @@ final class ExactHlsSegmentDownloader implements Downloader {
     if (writer != null) {
       writer.cancel();
     }
+    wake();
+  }
+
+  /** Runs {@code action} once the playlists the video's player reads first are in the cache. */
+  void setOnPlaylistsCached(@NonNull Runnable action) {
+    onPlaylistsCached = action;
+  }
+
+  /** Whether a thread runs this download, or ran it: until then it waits in a queue. */
+  boolean isStarted() {
+    return started;
+  }
+
+  /**
+   * The video got a player, which reads the same cache: the download goes on to its end without
+   * waiting for the players, as a load of the video on screen. Stopped mid-segment instead, it
+   * kept the player waiting on the segment's cache lock until the stop landed (up to {@link
+   * NetworkPriority#SAMPLE_INTERVAL_MS} later), and the player then fetched the rest itself.
+   */
+  void handOff() {
+    handedOff = true;
+    wake();
+  }
+
+  @VisibleForTesting
+  boolean isHandedOff() {
+    return handedOff;
+  }
+
+  private void wake() {
+    synchronized (waitSignal) {
+      waitSignal.notifyAll();
+    }
+  }
+
+  /**
+   * The bandwidth meter's estimate. The meter learns the type of network on the main thread, which
+   * a launch keeps busy, and says 1 Mbit/s until then: the lowest quality was downloaded, and the
+   * player then loaded another one. Meanwhile, what it says once it knows.
+   */
+  static long bitrateEstimate(@NonNull Context context) {
+    if (NetworkTypeObserver.getInstance(context).getNetworkType() != C.NETWORK_TYPE_UNKNOWN) {
+      return SharedBandwidthMeter.get(context).getBitrateEstimate();
+    }
+    ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
+    boolean isMetered = connectivity == null || connectivity.isActiveNetworkMetered();
+    DefaultBandwidthMeter meter = SharedBandwidthMeter.builder(context).build();
+    meter.setNetworkTypeOverride(isMetered ? C.NETWORK_TYPE_4G : C.NETWORK_TYPE_WIFI);
+    return meter.getBitrateEstimate();
   }
 
   /**
@@ -273,7 +360,43 @@ final class ExactHlsSegmentDownloader implements Downloader {
       }
     }
     Uri segmentUri = UriUtil.resolveToUri(baseUri, segment.url);
-    out.add(new DataSpec(segmentUri, segment.byteRangeOffset, segment.byteRangeLength));
+    out.add(segmentDataSpec(segmentUri, segment.byteRangeOffset, segment.byteRangeLength));
+  }
+
+  /**
+   * A segment's data spec. It lets the cache split the segment into files of the prefetch's
+   * fragment size (VideoPlayerPlugin.PREFETCH_FRAGMENT_BYTES), which the cache writes only for data
+   * specs that allow it.
+   */
+  @VisibleForTesting
+  static DataSpec segmentDataSpec(@NonNull Uri uri, long offset, long length) {
+    return new DataSpec.Builder()
+        .setUri(uri)
+        .setPosition(offset)
+        .setLength(length)
+        .setFlags(DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)
+        .build();
+  }
+
+  /**
+   * Data specs for every media playlist except {@code chosen}. They are flagged so the shared
+   * bandwidth meter skips them: a 1 KB body read in a millisecond or two is a noisy sample that
+   * could move the variant ABR picks.
+   */
+  @VisibleForTesting
+  static List<DataSpec> otherMediaPlaylistSpecs(
+      @NonNull List<Uri> mediaPlaylistUrls, @NonNull Uri chosen) {
+    List<DataSpec> specs = new ArrayList<>();
+    for (Uri uri : mediaPlaylistUrls) {
+      if (!uri.equals(chosen)) {
+        specs.add(
+            new DataSpec.Builder()
+                .setUri(uri)
+                .setFlags(DataSpec.FLAG_ALLOW_GZIP | DataSpec.FLAG_MIGHT_NOT_USE_FULL_NETWORK_SPEED)
+                .build());
+      }
+    }
+    return specs;
   }
 
   private static DataSpec getCompressibleDataSpec(Uri uri) {

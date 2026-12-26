@@ -140,7 +140,8 @@ public class CacheDataSourceFactory implements DataSource.Factory {
 
         cacheDataSource.addTransferListener(transferListener);
 
-        return cacheDataSource;
+        // Playlists fetched ahead into memory (PlaylistMemory) are read from there.
+        return new PlaylistMemory.ServingDataSource(cacheDataSource);
     }
 
 

@@ -5,15 +5,18 @@
 package io.flutter.plugins.videoplayer;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.LongSparseArray;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
+import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
-import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 import androidx.media3.datasource.cache.CacheDataSink;
 import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.datasource.cache.SimpleCache;
@@ -21,7 +24,9 @@ import androidx.media3.exoplayer.offline.Downloader;
 
 import org.jetbrains.annotations.NotNull;
 
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -29,6 +34,8 @@ import java.util.concurrent.Executors;
 import io.flutter.FlutterInjector;
 import io.flutter.Log;
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
+import io.flutter.embedding.engine.plugins.activity.ActivityAware;
+import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding;
 import io.flutter.plugin.common.BinaryMessenger;
 import io.flutter.plugins.videoplayer.platformview.PlatformVideoViewFactory;
 import io.flutter.plugins.videoplayer.platformview.PlatformViewVideoPlayer;
@@ -39,20 +46,50 @@ import kotlin.Unit;
 import kotlin.jvm.functions.Function1;
 
 /** Android platform implementation of the VideoPlayerPlugin. */
-public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
+public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidVideoPlayerApi {
   private static final String TAG = "VideoPlayerPlugin";
 
   private final LongSparseArray<VideoPlayer> videoPlayers = new LongSparseArray<>();
   private FlutterState flutterState;
   @Nullable private PlaybackMetrics.Channel metricsChannel;
+  @Nullable private FeedPlayerPool feedPlayerPool;
   private final VideoPlayerOptions sharedOptions = new VideoPlayerOptions();
   private long nextPlayerIdentifier = 1;
 
   @UnstableApi
   private final Map<String, Downloader> preloadDownloadersByUri = new ConcurrentHashMap<>();
 
+  /**
+   * How long a canceled preload goes on in case its video's player prepares: Dart cancels a
+   * video's preload as it gives the video a player, whose prepare follows in the same frame.
+   */
+  static final long HAND_OFF_MS = 100;
+
+  /**
+   * The size of the cache files a segment prefetch writes. The cache lets a reader read only the
+   * files a writer has finished, and blocks it on the rest until that writer stops: a player that
+   * prepares while its video's first segment is still being prefetched starts on the files already
+   * written instead of waiting for the whole segment (up to ~1.2 MB). 256 KB holds ~0.5 s of the
+   * 720p rendition, the buffer a start needs; each file is a row in the cache's database.
+   */
+  @VisibleForTesting static final long PREFETCH_FRAGMENT_BYTES = 256 * 1024;
+
+  /** Canceled preloads within {@link #HAND_OFF_MS}, by URI. Main thread. */
+  private final Map<String, Downloader> handOffs = new ConcurrentHashMap<>();
+
   private final ExecutorService preloadExecutor = Executors.newFixedThreadPool(2);
+  // Playlist-only prefetches (segmentCount 0) run apart, so a run of them never queues ahead of
+  // the segment prefetches of the videos next in line. Several at once only while no video plays
+  // (PlaylistMemory.prefetchInTurn).
+  private final ExecutorService playlistExecutor =
+      Executors.newFixedThreadPool(PlaylistMemory.SLOTS);
   private final Handler mainThreadHandler = new Handler(Looper.getMainLooper());
+
+  /** How long {@link #dispose(long)} lets a stopped player tear its decoders down before release. */
+  private static final long RELEASE_DELAY_MS = 1000;
+
+  /** Players stopped by {@link #dispose(long)} that are not released yet. */
+  private final Set<VideoPlayer> playersToRelease = new HashSet<>();
 
   /** Register this with the v2 embedding for the plugin to respond to lifecycle callbacks. */
   public VideoPlayerPlugin() {}
@@ -70,6 +107,13 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
             binding.getTextureRegistry());
     flutterState.startListening(this, binding.getBinaryMessenger());
     metricsChannel = new PlaybackMetrics.Channel(binding.getBinaryMessenger(), videoPlayers::get);
+    // The feeds' players; created on the first feed video (FeedPlayerPool.create).
+    feedPlayerPool =
+        new FeedPlayerPool(
+            binding.getApplicationContext(),
+            binding.getBinaryMessenger(),
+            binding.getTextureRegistry(),
+            this::handOffPreload);
 
     // Housekeeping for the per-video cached-segment metadata files (runs off the main thread).
     CachedSegmentIndex.scheduleCleanup(binding.getApplicationContext());
@@ -81,6 +125,52 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
             new PlatformVideoViewFactory(videoPlayers::get));
   }
 
+  /** The download {@link #warmUp} began, until the activity's engine takes it. Main thread. */
+  @Nullable
+  @OptIn(markerClass = UnstableApi.class)
+  private static LaunchDownload launchDownload;
+
+  /** Whether this engine took the launch's download. */
+  private boolean launchDownloadTaken;
+
+  /**
+   * Begins the download of the app's saved video ({@link LaunchDownload}). Called first thing in
+   * the activity's {@code onCreate}, it has a head start on the engine, which takes ~150 ms of the
+   * main thread to attach this plugin. Optional: the download otherwise begins at that attach.
+   */
+  @OptIn(markerClass = UnstableApi.class)
+  public static void warmUp(@NonNull Context context) {
+    launchDownload = LaunchDownload.start(context.getApplicationContext());
+  }
+
+  /**
+   * The app's screen starts: its saved video downloads, before Dart runs. Not on the engine's
+   * attach: engines started in the background (a push message, a home screen widget, a scheduled
+   * task) attach every plugin too, and must not download a video nobody opened.
+   */
+  @OptIn(markerClass = UnstableApi.class)
+  @Override
+  public void onAttachedToActivity(@NonNull ActivityPluginBinding binding) {
+    if (launchDownloadTaken) {
+      return;
+    }
+    launchDownloadTaken = true;
+    if (launchDownload == null) {
+      warmUp(binding.getActivity());
+    }
+    launchDownload.video.thenAccept(this::takeOver);
+    launchDownload = null;
+  }
+
+  @Override
+  public void onDetachedFromActivityForConfigChanges() {}
+
+  @Override
+  public void onReattachedToActivityForConfigChanges(@NonNull ActivityPluginBinding binding) {}
+
+  @Override
+  public void onDetachedFromActivity() {}
+
   @Override
   public void onDetachedFromEngine(@NonNull FlutterPluginBinding binding) {
     if (flutterState == null) {
@@ -91,8 +181,12 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
       metricsChannel.dispose();
       metricsChannel = null;
     }
+    // Before the engine goes: a frame reaching the texture of a detached engine crashes it.
+    if (feedPlayerPool != null) {
+      feedPlayerPool.dispose();
+      feedPlayerPool = null;
+    }
     flutterState = null;
-    ApplicationContextHolder.set(null);
     onDestroy();
   }
 
@@ -101,6 +195,11 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
       videoPlayers.valueAt(i).dispose();
     }
     videoPlayers.clear();
+    // Released now, while their surfaces can still be released with the engine.
+    for (VideoPlayer player : playersToRelease) {
+      player.dispose();
+    }
+    playersToRelease.clear();
   }
 
   @OptIn(markerClass = UnstableApi.class)
@@ -115,7 +214,12 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
       downloader.cancel();
     }
     preloadDownloadersByUri.clear();
+    for (Downloader downloader : handOffs.values()) {
+      downloader.cancel();
+    }
+    handOffs.clear();
     preloadExecutor.shutdownNow();
+    playlistExecutor.shutdownNow();
   }
 
   @Override
@@ -207,7 +311,7 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
 
     long id = nextPlayerIdentifier++;
     final String streamInstance = Long.toString(id);
-    TextureRegistry.SurfaceProducer handle = flutterState.textureRegistry.createSurfaceProducer();
+    TextureRegistry.SurfaceProducer handle = VideoSurfaceProducers.create(flutterState.textureRegistry);
     VideoPlayerOptions playerOptions = new VideoPlayerOptions(sharedOptions);
     playerOptions.backBufferDurationMs = options.getBackBufferDurationMs();
 
@@ -284,8 +388,19 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
   @Override
   public void dispose(long playerId) {
     VideoPlayer player = getPlayer(playerId);
-    player.dispose();
     videoPlayers.remove(playerId);
+    // Released right away, the player kept the main thread waiting until its playback thread had
+    // torn the decoders down: 45 ms on average, up to 76 ms, for each video passed while flinging
+    // the feed. Stopped first, it has little left to wait for when it is released.
+    player.stopForDispose();
+    playersToRelease.add(player);
+    mainThreadHandler.postDelayed(
+        () -> {
+          if (playersToRelease.remove(player)) {
+            player.dispose();
+          }
+        },
+        RELEASE_DELAY_MS);
   }
 
   @Override
@@ -317,8 +432,12 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
       ResultCompat.success(null, callback);
       return;
     }
-
     cancelPreload(uri);
+    // Not kept for a player: the new download writes the same cache.
+    Downloader previous = handOffs.remove(uri);
+    if (previous != null) {
+      previous.cancel();
+    }
 
     DefaultHttpDataSource.Factory httpDataSourceFactory = new DefaultHttpDataSource.Factory();
     httpDataSourceFactory.setUserAgent("ExoPlayer");
@@ -328,7 +447,33 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
     // next preload pick follows the network sooner (on a slow network most downloads are
     // preloads, and without them the estimate stays at its optimistic initial value longer).
     httpDataSourceFactory.setTransferListener(
-        DefaultBandwidthMeter.getSingletonInstance(flutterState.applicationContext));
+        SharedBandwidthMeter.get(flutterState.applicationContext));
+
+    if (segmentCount == 0) {
+      // Playlists only, into memory (PlaylistMemory), on their own thread: a run of them never
+      // queues ahead of the segment prefetches of the videos next in line.
+      DataSource.Factory network = CountingDataSource.wrap(httpDataSourceFactory);
+      playlistExecutor.execute(
+          () -> {
+            Throwable error = null;
+            try {
+              PlaylistMemory.prefetchInTurn(
+                  network, Uri.parse(uri), NetworkPriority.isAnyPlaying());
+            } catch (Exception e) {
+              error = e;
+            }
+            final Throwable finalError = error;
+            mainThreadHandler.post(
+                () -> {
+                  if (finalError != null) {
+                    ResultCompat.failure(finalError, callback);
+                  } else {
+                    ResultCompat.success(null, callback);
+                  }
+                });
+          });
+      return;
+    }
 
     SimpleCache simpleCache =
         SimpleCacheSingleton.getInstance(
@@ -337,17 +482,9 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
                 sharedOptions.cacheDirectory)
             .simpleCache;
 
-    // No explicit CacheKeyFactory - defaults to URI-based keys, same as
-    // CacheDataSourceFactory.createDataSource() (which also passes a null factory), so preload
-    // and playback resolve to identical cache keys.
     CacheDataSource.Factory cacheDataSourceFactory =
-        new CacheDataSource.Factory()
-            .setCache(simpleCache)
-            .setUpstreamDataSourceFactory(CountingDataSource.wrap(httpDataSourceFactory))
-            .setCacheWriteDataSinkFactory(
-                new CacheDataSink.Factory()
-                    .setCache(simpleCache)
-                    .setFragmentSize(sharedOptions.maxFileBytes));
+        prefetchCacheDataSourceFactory(
+            simpleCache, CountingDataSource.wrap(httpDataSourceFactory));
 
     Downloader downloader =
         new ExactHlsSegmentDownloader(
@@ -359,7 +496,12 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
         () -> {
           Throwable error = null;
           try {
-            downloader.download(null);
+            // Data Saver asks apps to use as little data as they can: only the players around the
+            // video on screen load, not the videos further out. Playlists (segmentCount 0) are a
+            // few KB each. Checked here: its two system calls took up to 10 ms on the main thread.
+            if (!isDataSaverOn(flutterState.applicationContext)) {
+              downloader.download(null);
+            }
           } catch (InterruptedException e) {
             // Canceled via cancelPreload() - not an error condition.
             Thread.currentThread().interrupt();
@@ -385,13 +527,108 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
         });
   }
 
+  /**
+   * Takes over the launch's download, one segment as {@link #preloadIntoCache} would. Registered as
+   * Dart's preloads are, so Dart can cancel it, a later preload of the same video replaces it, and
+   * the video's player goes on with it ({@link #handOffPreload}): the first pooled player loads the
+   * video beside it, before Dart asks for it ({@link FeedPlayerPool#loadAtLaunch}). It does so once
+   * the playlists are in the cache: a player that waited for the download to write one did not know
+   * where it ends and asked the network for it again (~95 ms at a cold launch).
+   */
+  @VisibleForTesting
+  @OptIn(markerClass = UnstableApi.class)
+  void takeOver(@NonNull LaunchDownload.Video launch) {
+    if (preloadDownloadersByUri.putIfAbsent(launch.uri, launch.downloader) != null) {
+      // Dart asked for this video already: its own preload goes on.
+      launch.downloader.cancel();
+      return;
+    }
+    launch.ended.thenRun(() -> preloadDownloadersByUri.remove(launch.uri, launch.downloader));
+    Map<String, Object> poolSetup = launch.poolSetup;
+    if (poolSetup == null) return;
+    launch.playlistsCached.thenRun(
+        () ->
+            mainThreadHandler.post(
+                () -> {
+                  if (feedPlayerPool != null) feedPlayerPool.loadAtLaunch(launch.uri, poolSetup);
+                }));
+  }
+
+  /** Whether Android's Data Saver applies to this app now: it is on, and the network is metered. */
+  static boolean isDataSaverOn(@NonNull Context context) {
+    ConnectivityManager connectivity = context.getSystemService(ConnectivityManager.class);
+    return connectivity != null
+        && connectivity.isActiveNetworkMetered()
+        && connectivity.getRestrictBackgroundStatus()
+            == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED;
+  }
+
   @OptIn(markerClass = UnstableApi.class)
   @Override
   public void cancelPreload(@NonNull String uri) {
     Downloader downloader = preloadDownloadersByUri.remove(uri);
-    if (downloader != null) {
-      downloader.cancel();
+    if (downloader == null) {
+      return;
     }
+    // Kept going for HAND_OFF_MS: if the video's player prepares meanwhile it takes the download
+    // over (handOffPreload), else it stops.
+    handOffs.put(uri, downloader);
+    mainThreadHandler.postDelayed(
+        () -> {
+          if (handOffs.remove(uri, downloader)) {
+            downloader.cancel();
+          }
+        },
+        HAND_OFF_MS);
+  }
+
+  /**
+   * The cache source a segment prefetch writes through, in {@link #PREFETCH_FRAGMENT_BYTES} files.
+   * No explicit CacheKeyFactory - defaults to URI-based keys, same as
+   * CacheDataSourceFactory.createDataSource() (which also passes a null factory), so preload and
+   * playback resolve to identical cache keys. Playlists fetched ahead ({@link PlaylistMemory}) come
+   * from memory instead of the network, as a player's do.
+   */
+  @VisibleForTesting
+  @OptIn(markerClass = UnstableApi.class)
+  static CacheDataSource.Factory prefetchCacheDataSourceFactory(
+      @NonNull SimpleCache cache, @NonNull DataSource.Factory network) {
+    return new CacheDataSource.Factory()
+        .setCache(cache)
+        .setUpstreamDataSourceFactory(
+            () -> new PlaylistMemory.ServingDataSource(network.createDataSource()))
+        .setCacheWriteDataSinkFactory(
+            new CacheDataSink.Factory().setCache(cache).setFragmentSize(PREFETCH_FRAGMENT_BYTES));
+  }
+
+  /**
+   * A pooled player prepares {@code uri}: a preload of it that is running goes on for that player,
+   * just canceled by Dart or not (the launch's own, which Dart does not know: it otherwise waited
+   * for the player, which waited for the part of the cache it was writing). Returns what stops it
+   * once the player leaves the video, or null.
+   *
+   * <p>One still waiting for a thread is dropped, as the player loads the video now. Handed over
+   * too, it started 7-28 s later in fast swiping at 20 Mbit/s, for a video long left, and kept both
+   * threads from the videos ahead.
+   */
+  @VisibleForTesting
+  @Nullable
+  @OptIn(markerClass = UnstableApi.class)
+  Runnable handOffPreload(@NonNull String uri) {
+    Downloader downloader = handOffs.remove(uri);
+    if (downloader == null) {
+      downloader = preloadDownloadersByUri.remove(uri);
+    }
+    if (downloader == null) {
+      return null;
+    }
+    if (!(downloader instanceof ExactHlsSegmentDownloader)
+        || !((ExactHlsSegmentDownloader) downloader).isStarted()) {
+      downloader.cancel();
+      return null;
+    }
+    ((ExactHlsSegmentDownloader) downloader).handOff();
+    return downloader::cancel;
   }
 
   @Override

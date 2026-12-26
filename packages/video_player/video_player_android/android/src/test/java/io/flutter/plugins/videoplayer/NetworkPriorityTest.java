@@ -20,21 +20,24 @@ public final class NetworkPriorityTest {
   public void tearDown() {
     NetworkPriority.setForegroundStarvedForTest(false);
     NetworkPriority.setInitializingForTest(false);
+    NetworkPriority.setFastNetworkForTest(false);
+    NetworkPriority.setNeighbourNotReadyForTest(false);
+    NetworkPriority.setStarvedUrlForTest(null);
   }
 
   @Test
   public void aPlayingLoadingPlayerShortOfBufferIsStarved() {
-    assertTrue(NetworkPriority.isStarved(true, true, Player.STATE_READY, LOW));
-    assertTrue(NetworkPriority.isStarved(true, true, Player.STATE_BUFFERING, 0));
+    assertTrue(NetworkPriority.isStarved(true, true, Player.STATE_READY, LOW, false));
+    assertTrue(NetworkPriority.isStarved(true, true, Player.STATE_BUFFERING, 0, false));
   }
 
   @Test
   public void enoughBufferPausedNotLoadingOrFinishedIsNotStarved() {
-    assertFalse(NetworkPriority.isStarved(true, true, Player.STATE_READY, ENOUGH));
-    assertFalse(NetworkPriority.isStarved(false, true, Player.STATE_BUFFERING, 0));
-    assertFalse(NetworkPriority.isStarved(true, false, Player.STATE_READY, 0));
-    assertFalse(NetworkPriority.isStarved(true, true, Player.STATE_ENDED, 0));
-    assertFalse(NetworkPriority.isStarved(true, true, Player.STATE_IDLE, 0));
+    assertFalse(NetworkPriority.isStarved(true, true, Player.STATE_READY, ENOUGH, false));
+    assertFalse(NetworkPriority.isStarved(false, true, Player.STATE_BUFFERING, 0, false));
+    assertFalse(NetworkPriority.isStarved(true, false, Player.STATE_READY, 0, false));
+    assertFalse(NetworkPriority.isStarved(true, true, Player.STATE_ENDED, 0, false));
+    assertFalse(NetworkPriority.isStarved(true, true, Player.STATE_IDLE, 0, false));
   }
 
   @Test
@@ -69,4 +72,71 @@ public final class NetworkPriorityTest {
     assertTrue(NetworkPriority.shouldPreloadsWait());
   }
 
+  @Test
+  public void onAFastNetworkAVideoWithItsFirstSegmentIsNotStarved() {
+    // A 2 s segment buffered: starved on a slow network, not on a fast one.
+    assertTrue(NetworkPriority.isStarved(true, true, Player.STATE_READY, 2000, false));
+    assertFalse(NetworkPriority.isStarved(true, true, Player.STATE_READY, 2000, true));
+    assertTrue(
+        NetworkPriority.isStarved(
+            true,
+            true,
+            Player.STATE_READY,
+            NetworkPriority.FAST_NETWORK_STARVED_BUFFER_MS - 1,
+            true));
+  }
+
+  @Test
+  public void aPlayingVideoStalledIsStarvedUntilItPlaysAgain() {
+    // After a stall it resumes at 2 s buffered, over the fast network's 1 s.
+    assertTrue(NetworkPriority.isStarved(true, true, Player.STATE_BUFFERING, 1500, true));
+    assertFalse(NetworkPriority.isStarved(true, true, Player.STATE_READY, 1500, true));
+  }
+
+  @Test
+  public void onAFastNetworkPreloadsWaitForAStarvedPlayerOrANeighbourNotReady() {
+    NetworkPriority.setFastNetworkForTest(true);
+    NetworkPriority.setInitializingForTest(true);
+    assertFalse(NetworkPriority.shouldPreloadsWait());
+    NetworkPriority.setNeighbourNotReadyForTest(true);
+    assertTrue(NetworkPriority.shouldPreloadsWait());
+    NetworkPriority.setNeighbourNotReadyForTest(false);
+    NetworkPriority.setForegroundStarvedForTest(true);
+    assertTrue(NetworkPriority.shouldPreloadsWait());
+  }
+
+  @Test
+  public void onASlowNetworkANeighbourNotReadyChangesNothing() {
+    NetworkPriority.setNeighbourNotReadyForTest(true);
+    assertFalse(NetworkPriority.shouldPreloadsWait());
+    assertFalse(NetworkPriority.shouldPlayingYield(10_000_000L));
+  }
+
+  @Test
+  public void aLeftVideoWaitsOnlyForAnotherStarvedVideo() {
+    assertFalse(NetworkPriority.shouldHeldVideoWait("a"));
+    NetworkPriority.setForegroundStarvedForTest(true);
+    assertTrue(NetworkPriority.shouldHeldVideoWait("a"));
+    NetworkPriority.setStarvedUrlForTest("b");
+    assertTrue(NetworkPriority.shouldHeldVideoWait("a"));
+    assertFalse(NetworkPriority.shouldHeldVideoWait("b"));
+  }
+
+  @Test
+  public void aPausedPlayerBufferingHasNotReachedItsFirstFrame() {
+    assertTrue(NetworkPriority.isNeighbourNotReady(false, Player.STATE_BUFFERING));
+    assertFalse(NetworkPriority.isNeighbourNotReady(false, Player.STATE_READY));
+    assertFalse(NetworkPriority.isNeighbourNotReady(false, Player.STATE_IDLE));
+    assertFalse(NetworkPriority.isNeighbourNotReady(true, Player.STATE_BUFFERING));
+  }
+
+  @Test
+  public void onAFastNetworkThePlayingPlayerYieldsToANeighbourOnlyAboveTheStarvedBuffer() {
+    long starvedUs = NetworkPriority.FAST_NETWORK_STARVED_BUFFER_MS * 1000;
+    NetworkPriority.setFastNetworkForTest(true);
+    assertFalse(NetworkPriority.shouldPlayingYield(starvedUs));
+    NetworkPriority.setNeighbourNotReadyForTest(true);
+    assertTrue(NetworkPriority.shouldPlayingYield(starvedUs));
+    assertFalse(NetworkPriority.shouldPlayingYield(starvedUs - 1));
+  }
 }

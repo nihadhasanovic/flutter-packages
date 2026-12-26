@@ -41,6 +41,7 @@ public class CustomHttpDataSource implements HttpDataSource {
         }
 
         DataSpec modifiedSpec = dataSpec;
+        long bytesToSkip = 0;
 
         if (uri.getLastPathSegment() != null && uri.getLastPathSegment().endsWith(".m3u8")) {
             customLogger.logD( "Detected .m3u8 file, stripping Range header");
@@ -50,6 +51,8 @@ public class CustomHttpDataSource implements HttpDataSource {
                     .setPosition(0)
                     .setLength(C.LENGTH_UNSET)
                     .build();
+            // Asked for the rest of a playlist (the cache holds its start), the whole one comes.
+            bytesToSkip = dataSpec.position;
         }
 
         long result = wrapped.open(modifiedSpec);
@@ -64,7 +67,23 @@ public class CustomHttpDataSource implements HttpDataSource {
             }
         }
 
-        return result;
+        if (bytesToSkip == 0) {
+            return result;
+        }
+        skip(bytesToSkip);
+        return result == C.LENGTH_UNSET ? result : Math.max(0, result - bytesToSkip);
+    }
+
+    /** Reads past the next {@code count} bytes, or to the end if that comes first. */
+    private void skip(long count) throws HttpDataSourceException {
+        byte[] buffer = new byte[4096];
+        while (count > 0) {
+            int read = wrapped.read(buffer, 0, (int) Math.min(buffer.length, count));
+            if (read == C.RESULT_END_OF_INPUT) {
+                return;
+            }
+            count -= read;
+        }
     }
 
     private Map<String, String> stripRange(Map<String, String> headers) {

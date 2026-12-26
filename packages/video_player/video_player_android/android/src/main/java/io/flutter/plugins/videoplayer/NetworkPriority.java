@@ -4,6 +4,7 @@
 
 package io.flutter.plugins.videoplayer;
 
+import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -11,6 +12,7 @@ import androidx.annotation.MainThread;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
+import androidx.media3.common.MediaItem;
 import androidx.media3.common.Player;
 import androidx.media3.exoplayer.ExoPlayer;
 
@@ -25,16 +27,27 @@ import java.util.Set;
  * <ul>
  *   <li>While a playing player is loading and has less than {@link #STARVED_BUFFER_MS} buffered,
  *       {@link #isForegroundStarved()} is true: paused players stop loading ({@link
- *       RoleAwareLoadControl}).
+ *       RoleAwareLoadControl}), except one still loading toward its start, and the segment a left
+ *       video or a video ahead that can start is downloading stops reading ({@link HeldLoadGate}).
  *   <li>Data-only preloads ({@link ExactHlsSegmentDownloader}) pause between reads while {@link
  *       #shouldPreloadsWait()}: a playing player is starved, or a player is still initializing
  *       (buffering before it was first ready). The video the user lands on is initializing too,
  *       and on a slow network two preloads otherwise take most of the bandwidth its first segment
  *       needs.
+ *   <li>On a fast network ({@link #FAST_NETWORK_BPS}), while a paused player has not reached its
+ *       first frame ({@link #isNeighbourNotReady}), the playing player stops loading once it has
+ *       {@link #FAST_NETWORK_STARVED_BUFFER_MS} buffered ({@link #shouldPlayingYield}) and preloads
+ *       wait: the next videos' first segments go before a second segment of the playing one.
  * </ul>
  *
  * <p>On a slow network the neighbours otherwise take a share of the bandwidth the current video
- * needs, and it stalls or never starts.
+ * needs, and it stalls or never starts. On a fast one ({@link #FAST_NETWORK_BPS}) both rules
+ * cost more than they save: feed videos come in 2 s segments, so a video just swiped to plays
+ * with one segment, under {@link #STARVED_BUFFER_MS}, and in swipes about 0.35 s apart every
+ * neighbour's first segment waited behind the playing video's second, which the swipe then left
+ * unwatched (their first frames came after their page had settled). There a playing player is
+ * starved only under {@link #FAST_NETWORK_STARVED_BUFFER_MS} and preloads don't wait for
+ * initializing players.
  *
  * <p>Players are sampled on the main thread, where ExoPlayer may be read, every {@link
  * #SAMPLE_INTERVAL_MS} while any is registered. A load control alone cannot tell: it is not asked
@@ -44,6 +57,12 @@ final class NetworkPriority {
   /** A playing player with less than this buffered gets the network to itself. */
   static final long STARVED_BUFFER_MS = 3000;
 
+  /** The shared bandwidth estimate from which the network counts as fast. */
+  static final long FAST_NETWORK_BPS = 15_000_000;
+
+  /** On a fast network, a playing player with less than this buffered gets the network. */
+  static final long FAST_NETWORK_STARVED_BUFFER_MS = 1000;
+
   static final long SAMPLE_INTERVAL_MS = 150;
 
   /** Longest a preload read waits in one go, so a stuck player cannot block preloads forever. */
@@ -51,12 +70,27 @@ final class NetworkPriority {
 
   private static final Set<ExoPlayer> players =
       Collections.newSetFromMap(new IdentityHashMap<>());
+  /**
+   * A paused player the user is on, still loading toward its first frame (the app plays it once
+   * ready): it counts as playing. Main thread.
+   */
+  @Nullable private static ExoPlayer focused;
+  /**
+   * Players whose video the user left ({@link HeldLoadGate#leave}): their download is closed, so
+   * one left before it was ready stays buffering, and is no neighbour still loading. Main thread.
+   */
+  private static final Set<ExoPlayer> left = Collections.newSetFromMap(new IdentityHashMap<>());
   // Created on first use, so the class loads without a main looper (JVM unit tests).
   @Nullable private static Handler handler;
   private static final Runnable sample = NetworkPriority::sample;
   private static boolean isSampling;
   private static volatile boolean starved;
+  /** The URL of the starved player's video, or null. */
+  @Nullable private static volatile String starvedUrl;
   private static volatile boolean initializing;
+  private static volatile boolean fastNetwork;
+  private static volatile boolean neighbourNotReady;
+  private static volatile boolean playing;
 
   private NetworkPriority() {}
 
@@ -75,10 +109,42 @@ final class NetworkPriority {
   @MainThread
   static void unregister(@NonNull ExoPlayer player) {
     players.remove(player);
+    left.remove(player);
+    if (focused == player) {
+      focused = null;
+    }
     if (players.isEmpty()) {
       starved = false;
+      starvedUrl = null;
       initializing = false;
+      neighbourNotReady = false;
+      playing = false;
     }
+  }
+
+  /** Marks {@code player} as the one the user is on while it is not playing yet, or unmarks it. */
+  @MainThread
+  static void setFocused(@NonNull ExoPlayer player, boolean isFocused) {
+    if (isFocused) {
+      focused = player;
+    } else if (focused == player) {
+      focused = null;
+    }
+  }
+
+  /** Marks {@code player}'s video as left by the user, or unmarks it. */
+  @MainThread
+  static void setLeft(@NonNull ExoPlayer player, boolean isLeft) {
+    if (isLeft) {
+      left.add(player);
+    } else {
+      left.remove(player);
+    }
+  }
+
+  /** Whether a video is playing or about to (a player set to play). Any thread. */
+  static boolean isAnyPlaying() {
+    return playing;
   }
 
   /** Whether the playing video needs all the bandwidth right now. Any thread. */
@@ -88,7 +154,26 @@ final class NetworkPriority {
 
   /** Whether data-only preloads should leave the network to the players. Any thread. */
   static boolean shouldPreloadsWait() {
-    return starved || initializing;
+    return starved || (fastNetwork ? neighbourNotReady : initializing);
+  }
+
+  /**
+   * Whether a player whose video {@code url} is held ({@link HeldLoadGate}) should stop reading: the
+   * playing video is short of buffer, and is another one. The same video in another
+   * player waits for this one's segment, which the cache locks while it downloads. Any thread.
+   */
+  static boolean shouldHeldVideoWait(@NonNull String url) {
+    return starved && !url.equals(starvedUrl);
+  }
+
+  /**
+   * Whether the playing player, with {@code bufferedUs} buffered, should leave the network to a
+   * paused player still loading toward its first frame. Any thread.
+   */
+  static boolean shouldPlayingYield(long bufferedUs) {
+    return fastNetwork
+        && neighbourNotReady
+        && bufferedUs >= FAST_NETWORK_STARVED_BUFFER_MS * 1000;
   }
 
   /**
@@ -104,7 +189,7 @@ final class NetworkPriority {
       if (elapsedMsSince(start) >= MAX_PRELOAD_WAIT_MS) {
         break;
       }
-      Thread.sleep(SAMPLE_INTERVAL_MS);
+      canceled.pause(SAMPLE_INTERVAL_MS);
     }
     return elapsedMsSince(start);
   }
@@ -119,31 +204,80 @@ final class NetworkPriority {
   }
 
   @VisibleForTesting
+  static void setStarvedUrlForTest(@Nullable String url) {
+    starvedUrl = url;
+  }
+
+  @VisibleForTesting
   static void setInitializingForTest(boolean value) {
     initializing = value;
   }
 
+  @VisibleForTesting
+  static void setFastNetworkForTest(boolean value) {
+    fastNetwork = value;
+  }
+
+  @VisibleForTesting
+  static void setNeighbourNotReadyForTest(boolean value) {
+    neighbourNotReady = value;
+  }
+
   interface Canceled {
     boolean isCanceled();
+
+    /** Waits between two looks at the players; a waiter that can be woken returns early. */
+    default void pause(long ms) throws InterruptedException {
+      Thread.sleep(ms);
+    }
   }
 
   @MainThread
   private static void sample() {
     boolean anyStarved = false;
+    @Nullable String anyStarvedUrl = null;
     boolean anyInitializing = false;
+    boolean anyNeighbourNotReady = false;
+    boolean anyPlaying = false;
+    final Context context = ApplicationContextHolder.get();
+    final boolean fast =
+        context != null
+            && SharedBandwidthMeter.get(context).getBitrateEstimate()
+                >= FAST_NETWORK_BPS;
     for (ExoPlayer player : players) {
+      if (left.contains(player)) {
+        continue;
+      }
       final int state = player.getPlaybackState();
       if (!anyStarved
           && isStarved(
-              player.getPlayWhenReady(), player.isLoading(), state, player.getTotalBufferedDuration())) {
+              player.getPlayWhenReady() || player == focused,
+              player.isLoading(),
+              state,
+              player.getTotalBufferedDuration(),
+              fast)) {
         anyStarved = true;
+        MediaItem item = player.getCurrentMediaItem();
+        if (item != null && item.localConfiguration != null) {
+          anyStarvedUrl = item.localConfiguration.uri.toString();
+        }
       }
       if (!anyInitializing && isInitializing(state, player.isLoading(), player.getDuration())) {
         anyInitializing = true;
       }
+      if (!anyNeighbourNotReady && isNeighbourNotReady(player.getPlayWhenReady(), state)) {
+        anyNeighbourNotReady = true;
+      }
+      if (player.getPlayWhenReady()) {
+        anyPlaying = true;
+      }
     }
+    starvedUrl = anyStarvedUrl;
     starved = anyStarved;
     initializing = anyInitializing;
+    neighbourNotReady = anyNeighbourNotReady;
+    playing = anyPlaying;
+    fastNetwork = fast;
     if (players.isEmpty()) {
       isSampling = false;
       return;
@@ -165,13 +299,29 @@ final class NetworkPriority {
         && durationMs == androidx.media3.common.C.TIME_UNSET;
   }
 
+  /**
+   * Whether a player is a paused one (a video prepared ahead or behind) that has not reached its
+   * first frame: a paused player that was ready stays {@code STATE_READY}.
+   */
+  @VisibleForTesting
+  static boolean isNeighbourNotReady(boolean playWhenReady, int playbackState) {
+    return !playWhenReady && playbackState == Player.STATE_BUFFERING;
+  }
+
   @VisibleForTesting
   static boolean isStarved(
-      boolean playWhenReady, boolean isLoading, int playbackState, long bufferedMs) {
+      boolean playWhenReady,
+      boolean isLoading,
+      int playbackState,
+      long bufferedMs,
+      boolean fastNetwork) {
+    // A stalled video resumes only at RoleAwareLoadControl.REBUFFER_RESUME_US, over the fast
+    // network's threshold: between the two it was frozen while its neighbours loaded.
     return playWhenReady
         && isLoading
         && playbackState != Player.STATE_ENDED
         && playbackState != Player.STATE_IDLE
-        && bufferedMs < STARVED_BUFFER_MS;
+        && (playbackState == Player.STATE_BUFFERING
+            || bufferedMs < (fastNetwork ? FAST_NETWORK_STARVED_BUFFER_MS : STARVED_BUFFER_MS));
   }
 }
