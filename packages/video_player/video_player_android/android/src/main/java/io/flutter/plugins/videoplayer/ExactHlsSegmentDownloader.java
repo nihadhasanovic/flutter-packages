@@ -221,6 +221,11 @@ final class ExactHlsSegmentDownloader implements Downloader {
 
   @VisibleForTesting
   void waitForPlayers() {
+    // Its video is ahead and waits: its player goes on with it at its turn.
+    if (handedOff && NetworkPriority.shouldAheadVideoWait(playlistUri.toString())) {
+      cancel();
+      return;
+    }
     try {
       long waited =
           NetworkPriority.awaitPlayers(
@@ -274,7 +279,9 @@ final class ExactHlsSegmentDownloader implements Downloader {
    * The video got a player, which reads the same cache: the download goes on to its end without
    * waiting for the players, as a load of the video on screen. Stopped mid-segment instead, it
    * kept the player waiting on the segment's cache lock until the stop landed (up to {@link
-   * NetworkPriority#SAMPLE_INTERVAL_MS} later), and the player then fetched the rest itself.
+   * NetworkPriority#SAMPLE_INTERVAL_MS} later), and the player then fetched the rest itself. That
+   * is right for a video ahead while the one the user is on needs a slow network for itself: there
+   * the download stops.
    */
   void handOff() {
     handedOff = true;

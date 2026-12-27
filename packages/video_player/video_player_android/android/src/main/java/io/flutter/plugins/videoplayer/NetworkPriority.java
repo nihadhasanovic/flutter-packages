@@ -18,6 +18,7 @@ import androidx.media3.exoplayer.ExoPlayer;
 
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -34,6 +35,9 @@ import java.util.Set;
  *       (buffering before it was first ready). The video the user lands on is initializing too,
  *       and on a slow network two preloads otherwise take most of the bandwidth its first segment
  *       needs.
+ *   <li>On a slow network the videos ahead do not share it with a video the user has just opened
+ *       ({@link #shouldAheadVideoWait}, {@link HeldLoadGate}): that one loads alone until it has
+ *       {@link #OPENED_BUFFER_MS}.
  *   <li>On a fast network ({@link #FAST_NETWORK_BPS}), while a paused player has not reached its
  *       first frame ({@link #isNeighbourNotReady}), the playing player stops loading once it has
  *       {@link #FAST_NETWORK_STARVED_BUFFER_MS} buffered ({@link #shouldPlayingYield}) and preloads
@@ -72,6 +76,9 @@ final class NetworkPriority {
    */
   static final long AHEAD_BUFFER_MS = 700;
 
+  /** What a video just opened loads before the ones ahead share a slow network with it. */
+  static final long OPENED_BUFFER_MS = 1000;
+
   /** Longest a preload read waits in one go, so a stuck player cannot block preloads forever. */
   static final long MAX_PRELOAD_WAIT_MS = 20000;
 
@@ -87,6 +94,8 @@ final class NetworkPriority {
    * one left before it was ready stays buffering, and is no neighbour still loading. Main thread.
    */
   private static final Set<ExoPlayer> left = Collections.newSetFromMap(new IdentityHashMap<>());
+  /** Players given their video while the user was on none ({@link #setPrepared}). Main thread. */
+  private static final Set<ExoPlayer> opened = Collections.newSetFromMap(new IdentityHashMap<>());
   // Created on first use, so the class loads without a main looper (JVM unit tests).
   @Nullable private static Handler handler;
   private static final Runnable sample = NetworkPriority::sample;
@@ -98,6 +107,8 @@ final class NetworkPriority {
   private static volatile boolean fastNetwork;
   private static volatile boolean neighbourNotReady;
   private static volatile boolean playing;
+  /** While the videos ahead wait for the one opened on a slow network, the URL of that one. */
+  @Nullable private static volatile String turnUrl;
 
   private NetworkPriority() {}
 
@@ -117,6 +128,7 @@ final class NetworkPriority {
   static void unregister(@NonNull ExoPlayer player) {
     players.remove(player);
     left.remove(player);
+    opened.remove(player);
     if (focused == player) {
       focused = null;
     }
@@ -126,6 +138,7 @@ final class NetworkPriority {
       initializing = false;
       neighbourNotReady = false;
       playing = false;
+      turnUrl = null;
     }
   }
 
@@ -137,6 +150,19 @@ final class NetworkPriority {
       playing = true;
     } else if (focused == player) {
       focused = null;
+    }
+  }
+
+  /**
+   * {@code player} was given a video. With the user on none, it is one they open: a tap on a grid's
+   * tile, or a feed's first video. The others are ahead of the one they are on.
+   */
+  @MainThread
+  static void setPrepared(@NonNull ExoPlayer player) {
+    if (landed() == null) {
+      opened.add(player);
+    } else {
+      opened.remove(player);
     }
   }
 
@@ -180,17 +206,73 @@ final class NetworkPriority {
   }
 
   /**
+   * Whether a video ahead of the user, {@code url}, should not download now: the network is slow and
+   * the video just opened has it to itself ({@link #updateTurn}). Any thread.
+   */
+  static boolean shouldAheadVideoWait(@NonNull String url) {
+    String turn = turnUrl;
+    return turn != null && !fastNetwork && !url.equals(turn);
+  }
+
+  /**
+   * Looks whether the videos ahead wait for the one the user is on. They do for one just opened,
+   * until it has its first second loaded: with three more first segments beside its own it moved
+   * twice as late, and stalled after that. Not for one swiped to: there the next swipes, which come
+   * soon, waited longer than it had gained. Each sample looks; called too as a video is landed on or
+   * can play, so that the videos ahead stop or go on at once.
+   */
+  @MainThread
+  static void updateTurn() {
+    @Nullable ExoPlayer landed = landed();
+    boolean isOpening =
+        landed != null
+            && opened.contains(landed)
+            && landed.getCurrentPosition() < OPENED_BUFFER_MS
+            && isShortOf(landed, OPENED_BUFFER_MS);
+    @Nullable String url = isOpening ? urlOf(landed) : null;
+    if (!Objects.equals(url, turnUrl)) {
+      turnUrl = url;
+      HeldLoadGate.wakeAll();
+    }
+  }
+
+  /** The player the user is on, or null: of two set to play, as one hands over, the ready one. */
+  @Nullable
+  private static ExoPlayer landed() {
+    @Nullable ExoPlayer landed = null;
+    for (ExoPlayer player : players) {
+      if ((player.getPlayWhenReady() || player == focused)
+          && (landed == null || player.getPlaybackState() == Player.STATE_READY)) {
+        landed = player;
+      }
+    }
+    return landed;
+  }
+
+  /**
    * Whether the paused {@code player}, not left by the user, still loads what its video needs to
    * move at once on landing.
    */
   @MainThread
   static boolean isAheadShort(@NonNull ExoPlayer player) {
-    if (left.contains(player)) return false;
+    return !left.contains(player) && isShortOf(player, AHEAD_BUFFER_MS);
+  }
+
+  /** Whether {@code player} cannot play yet, or still loads and has less than {@code bufferMs}. */
+  private static boolean isShortOf(@NonNull ExoPlayer player, long bufferMs) {
     int playbackState = player.getPlaybackState();
     return playbackState == Player.STATE_BUFFERING
         || (playbackState == Player.STATE_READY
             && player.isLoading()
-            && player.getTotalBufferedDuration() < AHEAD_BUFFER_MS);
+            && player.getTotalBufferedDuration() < bufferMs);
+  }
+
+  @Nullable
+  private static String urlOf(@NonNull ExoPlayer player) {
+    MediaItem item = player.getCurrentMediaItem();
+    return item == null || item.localConfiguration == null
+        ? null
+        : item.localConfiguration.uri.toString();
   }
 
   /**
@@ -233,6 +315,11 @@ final class NetworkPriority {
   @VisibleForTesting
   static void setStarvedUrlForTest(@Nullable String url) {
     starvedUrl = url;
+  }
+
+  @VisibleForTesting
+  static void setTurnUrlForTest(@Nullable String url) {
+    turnUrl = url;
   }
 
   @VisibleForTesting
@@ -284,10 +371,7 @@ final class NetworkPriority {
               player.getTotalBufferedDuration(),
               fast)) {
         anyStarved = true;
-        MediaItem item = player.getCurrentMediaItem();
-        if (item != null && item.localConfiguration != null) {
-          anyStarvedUrl = item.localConfiguration.uri.toString();
-        }
+        anyStarvedUrl = urlOf(player);
       }
       if (!anyInitializing && isInitializing(state, player.isLoading(), player.getDuration())) {
         anyInitializing = true;
@@ -305,6 +389,7 @@ final class NetworkPriority {
     neighbourNotReady = anyNeighbourNotReady;
     playing = anyPlaying;
     fastNetwork = fast;
+    updateTurn();
     if (players.isEmpty()) {
       isSampling = false;
       return;

@@ -50,6 +50,41 @@ public final class ExactHlsSegmentDownloaderTest {
     }
   }
 
+  /** Whether a download of {@code abc} handed to its player goes on while {@code landed} loads. */
+  private static boolean goesOnBesideTheVideoLandedOn(String landed, boolean isHandedOff) {
+    NetworkPriority.setTurnUrlForTest(landed);
+    try {
+      ExactHlsSegmentDownloader downloader =
+          new ExactHlsSegmentDownloader(
+              RuntimeEnvironment.getApplication(),
+              new CacheDataSource.Factory(),
+              "https://cdn.example/abc.m3u8",
+              1);
+      if (isHandedOff) downloader.handOff();
+      downloader.waitForPlayers();
+      return !downloader.isCanceled();
+    } finally {
+      NetworkPriority.setTurnUrlForTest(null);
+    }
+  }
+
+  @Test
+  public void aVideoAheadsDownloadStopsWhileTheOneLandedOnCannotPlay() {
+    assertFalse(goesOnBesideTheVideoLandedOn("https://cdn.example/landed.m3u8", true));
+  }
+
+  @Test
+  public void theDownloadOfTheVideoLandedOnGoesOn() {
+    assertTrue(goesOnBesideTheVideoLandedOn("https://cdn.example/abc.m3u8", true));
+    assertTrue(goesOnBesideTheVideoLandedOn(null, true));
+  }
+
+  @Test
+  public void aDownloadWithoutAPlayerDoesNotStop() {
+    // It waits for the players instead.
+    assertTrue(goesOnBesideTheVideoLandedOn("https://cdn.example/landed.m3u8", false));
+  }
+
   @Test
   public void cachesEveryOtherMediaPlaylistWithoutFeedingTheBandwidthMeter() {
     Uri v720 = Uri.parse("https://cdn.example/abc_720.m3u8");

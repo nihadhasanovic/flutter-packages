@@ -50,6 +50,8 @@ public final class HeldLoadGateTest {
     executor.shutdownNow();
     NetworkPriority.setForegroundStarvedForTest(false);
     NetworkPriority.setStarvedUrlForTest(null);
+    NetworkPriority.setTurnUrlForTest(null);
+    NetworkPriority.setFastNetworkForTest(false);
   }
 
   /** Unregisters {@code player} and lets the sampler see no players and stop, for the next test. */
@@ -120,7 +122,7 @@ public final class HeldLoadGateTest {
     byte[] bytes = {1, 2, 3, 4};
     HeldLoadGate gate = new HeldLoadGate();
     DataSource source =
-        gate.wrap(() -> new ByteArrayDataSource(bytes), LEFT).createDataSource();
+        gate.wrap(() -> new ByteArrayDataSource(bytes), LEFT, spec -> false).createDataSource();
     source.open(new DataSpec(Uri.parse(LEFT)));
     byte[] read = new byte[2];
     assertEquals(2, source.read(read, 0, 2));
@@ -193,7 +195,7 @@ public final class HeldLoadGateTest {
   /** {@code gate}'s data source over {@code upstream}, opened and read 2 bytes into. */
   private static DataSource openAndReadTwo(HeldLoadGate gate, RecordingSource upstream, int flags)
       throws IOException {
-    DataSource source = gate.wrap(() -> upstream, LEFT).createDataSource();
+    DataSource source = gate.wrap(() -> upstream, LEFT, spec -> false).createDataSource();
     source.open(new DataSpec.Builder().setUri(Uri.parse(LEFT)).setFlags(flags).build());
     assertEquals(2, source.read(new byte[2], 0, 2));
     return source;
@@ -300,6 +302,197 @@ public final class HeldLoadGateTest {
     gate.setHeld(true);
     assertEquals(2, source.read(new byte[2], 0, 2));
     assertEquals(0, upstream.closes);
+  }
+
+  /** Opens {@code gate}'s data source over {@code upstream} on the executor. */
+  private Future<Long> open(HeldLoadGate gate, RecordingSource upstream, boolean isCached, int flags) {
+    DataSource source = gate.wrap(() -> upstream, LEFT, spec -> isCached).createDataSource();
+    return executor.submit(
+        () -> source.open(new DataSpec.Builder().setUri(Uri.parse(LEFT)).setFlags(flags).build()));
+  }
+
+  @Test
+  public void aVideoAheadDownloadsOnceTheOneLandedOnCanPlay() throws Exception {
+    HeldLoadGate gate = new HeldLoadGate();
+    gate.nextVideo();
+    NetworkPriority.setTurnUrlForTest(PLAYING);
+    RecordingSource upstream = new RecordingSource(new byte[] {1, 2, 3, 4});
+    Future<Long> open = open(gate, upstream, /* isCached= */ false, 0);
+    Thread.sleep(200);
+    assertFalse(open.isDone());
+    assertEquals(Collections.emptyList(), upstream.openedAt);
+
+    NetworkPriority.setTurnUrlForTest(null);
+    assertEquals(4, (long) open.get(NetworkPriority.SAMPLE_INTERVAL_MS + 500, TimeUnit.MILLISECONDS));
+  }
+
+  @Test
+  public void aVideoAheadsDownloadClosesAndGoesOnWhereItStoppedOnceTheOneLandedOnCanPlay()
+      throws Exception {
+    HeldLoadGate gate = new HeldLoadGate();
+    gate.nextVideo();
+    RecordingSource upstream = new RecordingSource(new byte[] {1, 2, 3, 4});
+    DataSource source = openAndReadTwo(gate, upstream, 0);
+
+    NetworkPriority.setTurnUrlForTest(PLAYING);
+    byte[] read = new byte[2];
+    Future<Integer> next = executor.submit(() -> source.read(read, 0, 2));
+    Thread.sleep(200);
+    assertFalse(next.isDone());
+    assertEquals(1, upstream.closes);
+
+    NetworkPriority.setTurnUrlForTest(null);
+    assertEquals(
+        2, (int) next.get(NetworkPriority.SAMPLE_INTERVAL_MS + 500, TimeUnit.MILLISECONDS));
+    assertArrayEquals(new byte[] {3, 4}, read);
+    assertEquals(Arrays.asList(0L, 2L), upstream.openedAt);
+  }
+
+  @Test
+  public void aVideoAheadDownloadsAtOnceAsTheUserLandsOnIt() throws Exception {
+    HeldLoadGate gate = new HeldLoadGate();
+    gate.nextVideo();
+    NetworkPriority.setTurnUrlForTest(PLAYING);
+    Future<Long> open =
+        open(gate, new RecordingSource(new byte[] {1, 2, 3, 4}), /* isCached= */ false, 0);
+    Thread.sleep(200);
+    assertFalse(open.isDone());
+    long landedAt = System.nanoTime();
+    gate.land();
+    open.get(1, TimeUnit.SECONDS);
+    // Woken at once: the next look (every 150 ms from the start) would come ~100 ms later.
+    assertTrue((System.nanoTime() - landedAt) / 1_000_000L < 50);
+  }
+
+  @Test
+  public void aVideoAheadsWaitEndsOnceThePlayerHasAnotherVideo() throws Exception {
+    HeldLoadGate gate = new HeldLoadGate();
+    gate.nextVideo();
+    NetworkPriority.setTurnUrlForTest(PLAYING);
+    RecordingSource upstream = new RecordingSource(new byte[] {1, 2, 3, 4});
+    Future<Long> open = open(gate, upstream, /* isCached= */ false, 0);
+    Thread.sleep(200);
+    gate.nextVideo();
+    ExecutionException error =
+        assertThrows(ExecutionException.class, () -> open.get(1, TimeUnit.SECONDS));
+    assertTrue(error.getCause() instanceof IOException);
+    assertEquals(Collections.emptyList(), upstream.openedAt);
+  }
+
+  @Test
+  public void aVideoAheadLoadsAtOnceWhatNeedsNoTurn() throws Exception {
+    HeldLoadGate gate = new HeldLoadGate();
+    gate.nextVideo();
+    byte[] bytes = {1, 2, 3, 4};
+    NetworkPriority.setTurnUrlForTest(PLAYING);
+    // In the cache, or a playlist.
+    assertEquals(4, (long) open(gate, new RecordingSource(bytes), true, 0).get(1, TimeUnit.SECONDS));
+    assertEquals(
+        4,
+        (long)
+            open(gate, new RecordingSource(bytes), false, DataSpec.FLAG_ALLOW_GZIP)
+                .get(1, TimeUnit.SECONDS));
+    // The network has room for both.
+    NetworkPriority.setFastNetworkForTest(true);
+    assertEquals(4, (long) open(gate, new RecordingSource(bytes), false, 0).get(1, TimeUnit.SECONDS));
+    NetworkPriority.setFastNetworkForTest(false);
+    // The video landed on is this one, in another player.
+    NetworkPriority.setTurnUrlForTest(LEFT);
+    assertEquals(4, (long) open(gate, new RecordingSource(bytes), false, 0).get(1, TimeUnit.SECONDS));
+  }
+
+  /** A registered player given the video {@code url}, which it is loading. */
+  private static ExoPlayer preparedPlayer(String url) {
+    ExoPlayer player = mock(ExoPlayer.class);
+    when(player.getPlaybackState()).thenReturn(Player.STATE_BUFFERING);
+    when(player.isLoading()).thenReturn(true);
+    when(player.getCurrentMediaItem()).thenReturn(MediaItem.fromUri(Uri.parse(url)));
+    NetworkPriority.register(player);
+    NetworkPriority.setPrepared(player);
+    return player;
+  }
+
+  @Test
+  public void theVideosAheadWaitForTheOneOpenedUntilItsFirstSecondIsLoaded() {
+    ExoPlayer opened = preparedPlayer(PLAYING);
+    try {
+      NetworkPriority.updateTurn();
+      assertFalse(NetworkPriority.shouldAheadVideoWait(LEFT));
+
+      NetworkPriority.setFocused(opened, true);
+      NetworkPriority.updateTurn();
+      assertTrue(NetworkPriority.shouldAheadVideoWait(LEFT));
+      assertFalse(NetworkPriority.shouldAheadVideoWait(PLAYING));
+
+      NetworkPriority.setFocused(opened, false);
+      when(opened.getPlayWhenReady()).thenReturn(true);
+      when(opened.getPlaybackState()).thenReturn(Player.STATE_READY);
+      when(opened.getTotalBufferedDuration()).thenReturn(600L);
+      NetworkPriority.updateTurn();
+      assertTrue(NetworkPriority.shouldAheadVideoWait(LEFT));
+
+      when(opened.getTotalBufferedDuration()).thenReturn(1000L);
+      NetworkPriority.updateTurn();
+      assertFalse(NetworkPriority.shouldAheadVideoWait(LEFT));
+
+      // Later stalls are not its opening.
+      when(opened.getPlaybackState()).thenReturn(Player.STATE_BUFFERING);
+      when(opened.getCurrentPosition()).thenReturn(1000L);
+      NetworkPriority.updateTurn();
+      assertFalse(NetworkPriority.shouldAheadVideoWait(LEFT));
+    } finally {
+      unregister(opened);
+    }
+  }
+
+  // The swipes after it waited longer than it had gained.
+  @Test
+  public void theVideosAheadDoNotWaitForOneSwipedTo() {
+    ExoPlayer opened = preparedPlayer(PLAYING);
+    when(opened.getPlayWhenReady()).thenReturn(true);
+    ExoPlayer next = preparedPlayer(LEFT);
+    try {
+      when(opened.getPlayWhenReady()).thenReturn(false);
+      NetworkPriority.setFocused(next, true);
+      NetworkPriority.updateTurn();
+      assertFalse(NetworkPriority.shouldAheadVideoWait("https://cdn.example/after.m3u8"));
+
+      // Opened by a tap later on, the same player's video goes first.
+      NetworkPriority.setFocused(next, false);
+      NetworkPriority.setPrepared(next);
+      NetworkPriority.setFocused(next, true);
+      NetworkPriority.updateTurn();
+      assertTrue(NetworkPriority.shouldAheadVideoWait("https://cdn.example/after.m3u8"));
+    } finally {
+      NetworkPriority.setFocused(next, false);
+      unregister(next);
+      unregister(opened);
+    }
+  }
+
+  @Test
+  public void aVideoAheadGoesOnAtOnceAsItsTurnComes() throws Exception {
+    ExoPlayer landed = preparedPlayer(PLAYING);
+    when(landed.getPlayWhenReady()).thenReturn(true);
+    try {
+      NetworkPriority.updateTurn();
+      HeldLoadGate gate = new HeldLoadGate();
+      gate.nextVideo();
+      Future<Long> open =
+          open(gate, new RecordingSource(new byte[] {1, 2, 3, 4}), /* isCached= */ false, 0);
+      Thread.sleep(200);
+      assertFalse(open.isDone());
+
+      when(landed.getTotalBufferedDuration()).thenReturn(1000L);
+      when(landed.getPlaybackState()).thenReturn(Player.STATE_READY);
+      long readyAt = System.nanoTime();
+      NetworkPriority.updateTurn();
+      open.get(1, TimeUnit.SECONDS);
+      // The next look by itself would come ~100 ms later.
+      assertTrue((System.nanoTime() - readyAt) / 1_000_000L < 50);
+    } finally {
+      unregister(landed);
+    }
   }
 
   @Test

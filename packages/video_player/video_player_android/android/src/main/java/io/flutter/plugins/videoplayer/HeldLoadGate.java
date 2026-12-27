@@ -15,13 +15,16 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
 /**
  * Stops the segment downloads of a pooled player the user is not on. A video left (paused after
  * playing or focused, or parked) closes its download until the user comes back to it ({@link
  * #leave}). What the cache holds of it still loads: put back to its start, it shows that frame as
  * the user returns, not the one it was left at. A video ahead that can start holds its reads while
- * the video the user is on is short of buffer ({@link NetworkPriority#shouldHeldVideoWait}).
+ * the video the user is on is short of buffer ({@link NetworkPriority#shouldHeldVideoWait}). On a
+ * slow network it downloads nothing while a video just opened needs the network for itself ({@link
+ * NetworkPriority#shouldAheadVideoWait}).
  *
  * <p>The load control stops a paused player only between segments: a left video's segment still
  * downloading went on to its end beside the first segment of the video landed on. Swiped through
@@ -42,16 +45,30 @@ final class HeldLoadGate {
   private volatile int video;
   /** The video the user left, whose download is closed, or -1. */
   private volatile int leftVideo = -1;
-  private final Object signal = new Object();
+  /** Whether the user has not been on the video yet. */
+  private volatile boolean isAhead;
+  /** One for all gates: a video ahead waits for another player's video ({@link #wakeAll}). */
+  private static final Object signal = new Object();
+
+  /** The videos waiting look again whether they may load. Any thread. */
+  static void wakeAll() {
+    synchronized (signal) {
+      signal.notifyAll();
+    }
+  }
+
+  /** Main thread. The user is on the video: it loads. */
+  void land() {
+    isAhead = false;
+    setHeld(false);
+  }
 
   /** Main thread. A video played, landed on or replaced lets its reads go on at once. */
   void setHeld(boolean held) {
     isHeld = held;
     if (!held) {
       leftVideo = -1;
-      synchronized (signal) {
-        signal.notifyAll();
-      }
+      wakeAll();
     }
   }
 
@@ -71,14 +88,13 @@ final class HeldLoadGate {
    */
   void nextVideo() {
     video++;
+    isAhead = true;
   }
 
   /** Main thread, after the player was stopped or released: a read waiting closed ends. */
   void endVideo() {
     video++;
-    synchronized (signal) {
-      signal.notifyAll();
-    }
+    wakeAll();
   }
 
   /**
@@ -110,15 +126,22 @@ final class HeldLoadGate {
     return (System.nanoTime() - startNanos) / 1_000_000L;
   }
 
-  /** {@code factory}'s data sources for the video {@code url}, each read first waiting here. */
+  /**
+   * {@code factory}'s data sources for the video {@code url}, each read first waiting here. {@code
+   * isCached} says whether what a data source is asked to open can be read without the network.
+   */
   @NonNull
-  DataSource.Factory wrap(@NonNull DataSource.Factory factory, @NonNull String url) {
-    return () -> new GatedDataSource(factory.createDataSource(), url, video);
+  DataSource.Factory wrap(
+      @NonNull DataSource.Factory factory,
+      @NonNull String url,
+      @NonNull Predicate<DataSpec> isCached) {
+    return () -> new GatedDataSource(factory.createDataSource(), url, isCached, video);
   }
 
   private final class GatedDataSource implements DataSource, TransferListener {
     private final DataSource upstream;
     private final String url;
+    private final Predicate<DataSpec> isCached;
     private final int ownVideo;
     @Nullable private DataSpec dataSpec;
     private long bytesRead;
@@ -126,9 +149,14 @@ final class HeldLoadGate {
     /** Whether the bytes read now come from the network, not from the cache. */
     private boolean isDownloading;
 
-    GatedDataSource(@NonNull DataSource upstream, @NonNull String url, int ownVideo) {
+    GatedDataSource(
+        @NonNull DataSource upstream,
+        @NonNull String url,
+        @NonNull Predicate<DataSpec> isCached,
+        int ownVideo) {
       this.upstream = upstream;
       this.url = url;
+      this.isCached = isCached;
       this.ownVideo = ownVideo;
       upstream.addTransferListener(this);
     }
@@ -162,6 +190,10 @@ final class HeldLoadGate {
     public long open(@NonNull DataSpec dataSpec) throws IOException {
       this.dataSpec = dataSpec;
       bytesRead = 0;
+      // Not opened to be closed at its first read: the network's buffers take in part of it.
+      if (isOthersTurn() && !isPlaylist(dataSpec) && !isCached.test(dataSpec)) {
+        awaitTurn();
+      }
       long length = upstream.open(dataSpec);
       isUpstreamOpen = true;
       return length;
@@ -170,12 +202,8 @@ final class HeldLoadGate {
     @Override
     public int read(@NonNull byte[] buffer, int offset, int length) throws IOException {
       DataSpec spec = dataSpec;
-      // A gzip body (a playlist) cannot be reopened at a byte position.
-      if (isDownloading
-          && leftVideo == ownVideo
-          && spec != null
-          && !spec.isFlagSet(DataSpec.FLAG_ALLOW_GZIP)) {
-        awaitReturn(spec);
+      if (isDownloading && isClosed() && spec != null && !isPlaylist(spec)) {
+        closeUntilTurn(spec);
       }
       long waited = await(url);
       if (waited > 0 && Vpm.isEnabled()) {
@@ -188,24 +216,54 @@ final class HeldLoadGate {
       return read;
     }
 
-    /**
-     * Closes the download of the video left, waits until the user comes back to it and reopens it
-     * where it stopped. Throws if the player moved on to another video, or stopped, meanwhile. No
-     * time limit: each of those wakes it, and a video paused on screen stays closed.
-     */
-    private void awaitReturn(@NonNull DataSpec spec) throws IOException {
+    /** A playlist's body is gzip, and cannot be reopened at a byte position. */
+    private boolean isPlaylist(@NonNull DataSpec spec) {
+      return spec.isFlagSet(DataSpec.FLAG_ALLOW_GZIP);
+    }
+
+    /** Whether the video is ahead of the user, and another one needs the network for itself. */
+    private boolean isOthersTurn() {
+      return isAhead && NetworkPriority.shouldAheadVideoWait(url);
+    }
+
+    /** Whether the video's download stays closed for now. */
+    private boolean isClosed() {
+      return leftVideo == ownVideo || isOthersTurn();
+    }
+
+    /** Closes the download, waits for its turn and reopens it where it stopped. */
+    private void closeUntilTurn(@NonNull DataSpec spec) throws IOException {
       if (isUpstreamOpen) {
         isUpstreamOpen = false;
         upstream.close();
         if (Vpm.isEnabled()) {
-          Vpm.log("leftClose id=" + Uri.parse(url).getLastPathSegment() + " at=" + bytesRead);
+          Vpm.log(
+              (leftVideo == ownVideo ? "leftClose" : "aheadClose") + " id="
+                  + Uri.parse(url).getLastPathSegment() + " at=" + bytesRead);
         }
       }
       final long start = System.nanoTime();
+      awaitTurn();
+      upstream.open(spec.subrange(bytesRead));
+      isUpstreamOpen = true;
+      if (Vpm.isEnabled()) {
+        Vpm.log(
+            "leftResume id=" + Uri.parse(url).getLastPathSegment() + " at=" + bytesRead
+                + " ms=" + elapsedMsSince(start));
+      }
+    }
+
+    /**
+     * Waits until the user comes back to the video left, or it is the turn of the one ahead. Throws
+     * if the player moved on to another video, or stopped, meanwhile. No time limit: each of those
+     * wakes it, and a video paused on screen stays closed.
+     */
+    private void awaitTurn() throws IOException {
       synchronized (signal) {
-        while (leftVideo == ownVideo && video == ownVideo) {
+        while (isClosed() && video == ownVideo) {
           try {
-            signal.wait();
+            // A video ahead also looks again by itself: nothing wakes it as the network gets fast.
+            signal.wait(leftVideo == ownVideo ? 0 : NetworkPriority.SAMPLE_INTERVAL_MS);
           } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new InterruptedIOException();
@@ -214,13 +272,6 @@ final class HeldLoadGate {
       }
       if (video != ownVideo) {
         throw new IOException("The player moved on from this video");
-      }
-      upstream.open(spec.subrange(bytesRead));
-      isUpstreamOpen = true;
-      if (Vpm.isEnabled()) {
-        Vpm.log(
-            "leftResume id=" + Uri.parse(url).getLastPathSegment() + " at=" + bytesRead
-                + " ms=" + elapsedMsSince(start));
       }
     }
 

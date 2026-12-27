@@ -242,7 +242,8 @@ final class PooledPlayer
     DataSource.Factory dataSources =
         heldLoads.wrap(
             cache != null ? cache : CountingDataSource.wrap(new DefaultDataSource.Factory(context)),
-            url);
+            url,
+            /* isCached= */ spec -> cache != null && cache.isCached(spec));
     MediaSource.Factory sources =
         Util.inferContentType(uri) == C.CONTENT_TYPE_HLS
             ? new HlsMediaSource.Factory(dataSources)
@@ -256,6 +257,7 @@ final class PooledPlayer
     // After setMediaSource: a read of the video before, woken here, ends once the player let it go.
     heldLoads.setHeld(false);
     NetworkPriority.setLeft(player, false);
+    NetworkPriority.setPrepared(player);
     long marker = generation;
     player
         .createMessage((messageType, payload) -> renderGeneration = marker)
@@ -272,7 +274,7 @@ final class PooledPlayer
               + " vol=" + player.getVolume());
     }
     playRequestedNs = System.nanoTime();
-    heldLoads.setHeld(false);
+    heldLoads.land();
     NetworkPriority.setLeft(player, false);
     setFocused(false);
     // Stopped in the background to free its decoder.
@@ -284,6 +286,7 @@ final class PooledPlayer
       player.seekToDefaultPosition();
     }
     player.play();
+    NetworkPriority.updateTurn();
   }
 
   void pause() {
@@ -304,10 +307,11 @@ final class PooledPlayer
    */
   void focus() {
     if (Vpm.isEnabled()) Vpm.log("focus id=" + fileName + " pool=" + id);
-    heldLoads.setHeld(false);
+    heldLoads.land();
     NetworkPriority.setLeft(player, false);
     setFocused(true);
     prepareStoppedInBackground();
+    NetworkPriority.updateTurn();
   }
 
   /**
@@ -447,6 +451,7 @@ final class PooledPlayer
   @Override
   public void onPlaybackStateChanged(int playbackState) {
     if (playbackState == Player.STATE_READY) {
+      NetworkPriority.updateTurn();
       reportReady();
       holdOnceLoaded();
     }

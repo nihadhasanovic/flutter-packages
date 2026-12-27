@@ -7,10 +7,12 @@ import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.TransferListener;
 import androidx.media3.datasource.cache.SimpleCache;
 import androidx.media3.datasource.cache.CacheDataSource;
+import androidx.media3.datasource.cache.CacheKeyFactory;
 import androidx.media3.datasource.FileDataSource;
 import androidx.media3.datasource.cache.CacheDataSink;
 
@@ -118,6 +120,12 @@ public class CacheDataSourceFactory implements DataSource.Factory {
     @OptIn(markerClass = UnstableApi.class)
     void setHeaders(Map<String, String> httpHeaders) {
         defaultHttpDataSourceFactory.setDefaultRequestProperties(httpHeaders);
+    }
+
+    /** Whether the cache holds the first byte of {@code dataSpec}. */
+    boolean isCached(@NonNull DataSpec dataSpec) {
+        return SimpleCacheSingleton.getInstance(context, maxCacheSize, cacheDirectory)
+                .simpleCache.isCached(CacheKeyFactory.DEFAULT.buildCacheKey(dataSpec), dataSpec.position, 1);
     }
 
     @NonNull
