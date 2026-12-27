@@ -913,6 +913,21 @@ private let hlsAudioTestURI =
     task.unblock.signal()
   }
 
+  @Test func aPlayerTakesOverFromThePreloadOfItsVideo() throws {
+    let task = BlockedPrefetchTask()
+    let otherTask = BlockedPrefetchTask()
+    let cacheManager = VideoPlayerCacheManager()
+    cacheManager.setValue(
+      NSMutableDictionary(dictionary: [hlsTestURI: task, "https://example.com/b.m3u8": otherTask]),
+      forKey: "prefetchTasksByURL")
+
+    _ = cacheManager.resolvedURL(for: try #require(URL(string: hlsTestURI)))
+
+    #expect(task.cancelStarted.wait(timeout: .now() + 5) == .success)
+    #expect(otherTask.cancelStarted.wait(timeout: .now() + 0.2) == .timedOut)
+    task.unblock.signal()
+  }
+
   // The server's start waits for its listener without a time limit, so it must not run on the
   // caller (the main thread).
   @Test func cacheServerStartsOffTheCallingThread() throws {

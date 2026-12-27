@@ -454,6 +454,9 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
 }
 
 - (NSURL *)resolvedURLForURL:(NSURL *)url {
+  // The player goes on from the bytes a stopped preload stored. Beside one that still runs, it
+  // would load the same segment a second time, from the start.
+  [self cancelPreloadForURL:url.absoluteString];
   NSURL *resolvedURL = url;
   BOOL cacheable = self.videoPlayerOptions.enableCache && FVPURLIsCacheableRemoteResource(url);
   if (cacheable && !atomic_load(&_cacheServerRunning)) {
