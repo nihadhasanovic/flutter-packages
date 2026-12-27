@@ -6,6 +6,7 @@ package io.flutter.plugins.videoplayer;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -134,6 +135,8 @@ public final class PlaylistMemoryTest {
     assertEquals(Arrays.asList(MASTER, V720, S720, V360), fast.openedUris());
     assertEquals(0, fast.opened.get(2).position);
     assertEquals(1, fast.opened.get(2).length);
+    assertTrue(PlaylistMemory.isInCdn(S720));
+    assertFalse(PlaylistMemory.isInCdn(S360));
 
     PlaylistMemory.clear();
     FakeNetwork slow = networkWithTwoVariants();

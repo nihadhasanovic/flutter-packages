@@ -48,6 +48,15 @@ final class PlaylistMemory {
         }
       };
 
+  /** The files the CDN was made to load ({@link #loadIntoCdn}), the last few hundred. */
+  private static final Map<Uri, Boolean> filesInCdn =
+      new LinkedHashMap<Uri, Boolean>() {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Uri, Boolean> eldest) {
+          return size() > MAX_PLAYLISTS;
+        }
+      };
+
   /**
    * Prefetches run at once on a fast network while no video plays: as many as a profile's grid
    * shows clips. A clip's playlists and its segment's byte take ~1 s on CDN misses, and with four
@@ -108,9 +117,20 @@ final class PlaylistMemory {
     return playlists.get(uri);
   }
 
+  /** Whether the CDN was made to load the start of the file at {@code uri}. Any thread. */
+  static synchronized boolean isInCdn(@NonNull Uri uri) {
+    return filesInCdn.containsKey(uri);
+  }
+
+  @VisibleForTesting
+  static synchronized void setInCdn(@NonNull Uri uri) {
+    filesInCdn.put(uri, true);
+  }
+
   @VisibleForTesting
   static synchronized void clear() {
     playlists.clear();
+    filesInCdn.clear();
   }
 
   /**
@@ -146,9 +166,10 @@ final class PlaylistMemory {
 
   /**
    * Asks for the first byte of {@code playlist}'s first segment: a CDN that has not got the file
-   * loads it for that, and the player that comes for it later waits less. Deep in profiles' grids
-   * the CDN had one clip in three; the first 160 KB of the others took 372 ms (p50), and 39 ms for
-   * six in seven of them with a byte asked for 3 s before (200 clips, Galaxy S26).
+   * loads its first mebibyte for that, and the player that comes for it later waits less ({@link
+   * FirstMebibyteDataSource}). Deep in profiles' grids the CDN had one clip in three; the first 160 KB
+   * of the others took 372 ms (p50), and 39 ms for six in seven of them with a byte asked for 3 s
+   * before (200 clips, Galaxy S26).
    */
   private static void loadIntoCdn(DataSource source, HlsMediaPlaylist playlist)
       throws IOException {
@@ -165,6 +186,7 @@ final class PlaylistMemory {
             .setLength(1)
             .setFlags(DataSpec.FLAG_MIGHT_NOT_USE_FULL_NETWORK_SPEED)
             .build());
+    setInCdn(uri);
   }
 
   /** Fetches the playlist at {@code uri} and keeps it, unless the answer is no playlist. */
