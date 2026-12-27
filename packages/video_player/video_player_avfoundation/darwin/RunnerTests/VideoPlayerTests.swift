@@ -488,6 +488,37 @@ private let hlsAudioTestURI =
     #expect(avPlayer.timedStarts == [1, 1])
   }
 
+  @Test func mutedFeedVideoThatJustBecameReadyStartsAtASetMoment() async throws {
+    let item = ItemWithoutLoadedRanges(url: try #require(URL(string: mp4TestURI)))
+    let avPlayer = TimedStartPlayer(playerItem: item)
+    let player = FVPVideoPlayer(
+      playerItem: StubPlayerItem(),
+      avFactory: StubFVPAVFactory(player: avPlayer),
+      viewProvider: StubViewProvider())
+    player.configureBuffering(
+      preloadForwardBufferDuration: 2, automaticallyWaitsToMinimizeStalling: true)
+    await withCheckedContinuation { continuation in
+      player.eventListener = StubEventListener(onInitialized: { continuation.resume() })
+    }
+
+    var error: FlutterError?
+    player.setVolume(0, error: &error)
+    player.playWithError(&error)
+    #expect(avPlayer.timedStarts.isEmpty)
+    player.pauseWithError(&error)
+
+    // With its sound on, the first moment of the sound would be missing.
+    item.keepsUp = true
+    player.setVolume(1, error: &error)
+    player.playWithError(&error)
+    #expect(avPlayer.timedStarts.isEmpty)
+    player.pauseWithError(&error)
+
+    player.setVolume(0, error: &error)
+    player.playWithError(&error)
+    #expect(avPlayer.timedStarts == [1])
+  }
+
   @Test func setPreventsDisplaySleepDuringVideoPlayback() {
     let stubAVFactory = StubFVPAVFactory(player: AVPlayer())
     let player = FVPVideoPlayer(
