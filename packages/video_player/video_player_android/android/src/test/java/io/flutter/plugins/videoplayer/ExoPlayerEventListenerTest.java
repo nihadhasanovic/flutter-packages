@@ -16,11 +16,14 @@ import static org.mockito.Mockito.when;
 
 import android.os.Looper;
 import androidx.media3.common.C;
+import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.Timeline;
+import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.hls.SampleQueueMappingException;
 import java.time.Duration;
 import org.junit.Before;
 import org.junit.Rule;
@@ -173,6 +176,20 @@ public final class ExoPlayerEventListenerTest {
         mock(Timeline.class), Player.TIMELINE_CHANGE_REASON_SOURCE_UPDATE);
 
     assertTrue(eventListener.calledSendInitialized());
+  }
+
+  @Test
+  public void onErrorOfASoundThatIsMissingLoadsAgainWithoutIt() {
+    when(mockExoPlayer.getTrackSelectionParameters()).thenReturn(TrackSelectionParameters.DEFAULT);
+
+    eventListener.onPlayerError(
+        new PlaybackException(
+            "",
+            new SampleQueueMappingException(MimeTypes.AUDIO_AAC),
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED));
+
+    verify(mockExoPlayer).prepare();
+    verifyNoInteractions(mockCallbacks);
   }
 
   @Test

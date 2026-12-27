@@ -19,14 +19,17 @@ import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.MediaItem;
+import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.Timeline;
+import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.VideoSize;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.LoadControl;
 import androidx.media3.exoplayer.PlayerMessage;
 import androidx.media3.exoplayer.analytics.PlayerId;
+import androidx.media3.exoplayer.hls.SampleQueueMappingException;
 import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.source.SinglePeriodTimeline;
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener;
@@ -77,6 +80,8 @@ public class FeedPlayerPoolTest {
               when(player.getPlaybackState()).thenReturn(Player.STATE_IDLE);
               when(player.getAudioAttributes()).thenReturn(AudioAttributes.DEFAULT);
               when(player.getVideoSize()).thenReturn(VideoSize.UNKNOWN);
+              when(player.getTrackSelectionParameters())
+                  .thenReturn(TrackSelectionParameters.DEFAULT);
               PlayerMessage message = mock(PlayerMessage.class);
               // Runs at once, as if the playback thread had taken it.
               when(player.createMessage(any()))
@@ -471,6 +476,43 @@ public class FeedPlayerPoolTest {
     assertFalse(factory.givesUpOnHungDecoder.getAsBoolean());
     feed.onMethodCall(new MethodCall("prepare", load(1)), mock(MethodChannel.Result.class));
     assertTrue(factory.givesUpOnHungDecoder.getAsBoolean());
+    feed.dispose();
+  }
+
+  // Recorded without sound: it stayed on its cover for good.
+  @Test
+  public void aVideoWithoutTheSoundItsPlaylistNamesLoadsAgainWithoutIt() {
+    BinaryMessenger messenger = mock(BinaryMessenger.class);
+    players.clear();
+    FeedPlayerPool feed = newPool(messenger);
+    feed.onMethodCall(new MethodCall("create", create()), mock(MethodChannel.Result.class));
+    feed.onMethodCall(new MethodCall("prepare", load(1)), mock(MethodChannel.Result.class));
+    ExoPlayer player = players.get(1);
+    verify(player, never()).setTrackSelectionParameters(any());
+
+    listener(player)
+        .onPlayerError(
+            new PlaybackException(
+                "",
+                new SampleQueueMappingException(MimeTypes.AUDIO_AAC),
+                PlaybackException.ERROR_CODE_IO_UNSPECIFIED));
+
+    ArgumentCaptor<TrackSelectionParameters> tracks =
+        ArgumentCaptor.forClass(TrackSelectionParameters.class);
+    verify(player).setTrackSelectionParameters(tracks.capture());
+    assertTrue(tracks.getValue().disabledTrackTypes.contains(C.TRACK_TYPE_AUDIO));
+    verify(player, times(2)).prepare();
+    assertEquals(List.of(), events(messenger));
+
+    // The player's next video has its sound, and the last one is gone by then.
+    when(player.getTrackSelectionParameters()).thenReturn(tracks.getValue());
+    clearInvocations(player);
+    feed.onMethodCall(new MethodCall("prepare", load(1)), mock(MethodChannel.Result.class));
+    InOrder order = inOrder(player);
+    order.verify(player).setMediaSource(any());
+    order.verify(player).setTrackSelectionParameters(tracks.capture());
+    order.verify(player).prepare();
+    assertFalse(tracks.getValue().disabledTrackTypes.contains(C.TRACK_TYPE_AUDIO));
     feed.dispose();
   }
 

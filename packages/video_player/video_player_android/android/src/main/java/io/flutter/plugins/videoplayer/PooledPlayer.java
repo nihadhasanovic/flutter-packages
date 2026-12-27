@@ -257,6 +257,8 @@ final class PooledPlayer
             : mediaSources.setDataSourceFactory(dataSources);
     // No stop() in between: a player that goes straight to its next video keeps its decoder.
     player.setMediaSource(sources.createMediaSource(MediaItem.fromUri(uri)));
+    // Not before: the player would read the last video's missing sound again.
+    MissingSound.reset(player);
     player.prepare();
     // After setMediaSource: a read of the video before, woken here, ends once the player let it go.
     heldLoads.setHeld(false);
@@ -541,6 +543,10 @@ final class PooledPlayer
       // Loads the video again on a new decoder and a new surface: the hung one holds the old one.
       player.setVideoSurface(surfaceProducer.getForcedNewSurface());
       player.prepare();
+      return;
+    }
+    if (MissingSound.playWithout(player, error)) {
+      if (Vpm.isEnabled()) Vpm.log("no sound in id=" + fileName + " pool=" + id);
       return;
     }
     if (Vpm.isEnabled()) {

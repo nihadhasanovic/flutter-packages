@@ -301,7 +301,7 @@ public abstract class ExoPlayerEventListener implements Player.Listener {
       // https://exoplayer.dev/live-streaming.html#behindlivewindowexception-and-error_code_behind_live_window
       exoPlayer.seekToDefaultPosition();
       exoPlayer.prepare();
-    } else {
+    } else if (!MissingSound.playWithout(exoPlayer, error)) {
       events.onError("VideoError", "Video player had error " + error, null);
     }
   }
