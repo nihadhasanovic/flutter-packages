@@ -454,6 +454,40 @@ private let hlsAudioTestURI =
     #expect(item.preferredForwardBufferDuration == 2)
   }
 
+  @Test func loadedFeedVideoStartsAtASetMoment() async throws {
+    let item = AVPlayerItem(url: try #require(URL(string: mp4TestURI)))
+    let avPlayer = TimedStartPlayer(playerItem: item)
+    let player = FVPVideoPlayer(
+      playerItem: StubPlayerItem(),
+      avFactory: StubFVPAVFactory(player: avPlayer),
+      viewProvider: StubViewProvider())
+    player.configureBuffering(
+      preloadForwardBufferDuration: 2, automaticallyWaitsToMinimizeStalling: true)
+    await withCheckedContinuation { continuation in
+      player.eventListener = StubEventListener(onInitialized: { continuation.resume() })
+    }
+    try await waitUntil { (item.loadedTimeRanges.first?.timeRangeValue.duration.seconds ?? 0) > 1 }
+
+    var error: FlutterError?
+    player.playWithError(&error)
+    // As Dart does after each play: it must not start the video anew.
+    player.setPlaybackSpeed(1, error: &error)
+    #expect(avPlayer.timedStarts == [1])
+    #expect(avPlayer.automaticallyWaitsToMinimizeStalling)
+    try await waitUntil { avPlayer.currentTime().seconds > 0.2 }
+
+    // The video is not at its new place yet.
+    player.pauseWithError(&error)
+    player.seek(to: 1000) { _ in }
+    player.playWithError(&error)
+    #expect(avPlayer.timedStarts == [1])
+    try await waitUntil { avPlayer.currentTime().seconds > 1.2 }
+
+    player.pauseWithError(&error)
+    player.playWithError(&error)
+    #expect(avPlayer.timedStarts == [1, 1])
+  }
+
   @Test func setPreventsDisplaySleepDuringVideoPlayback() {
     let stubAVFactory = StubFVPAVFactory(player: AVPlayer())
     let player = FVPVideoPlayer(
@@ -1371,6 +1405,13 @@ private let hlsAudioTestURI =
         }
       }
     }
+  }
+
+  private func waitUntil(_ condition: () -> Bool) async throws {
+    for _ in 0..<200 where !condition() {
+      try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    try #require(condition())
   }
 
   // TODO(stuartmorgan): Remove this in favor of just `await player.seek(...)` once
