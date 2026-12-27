@@ -132,6 +132,7 @@ final class PooledPlayer
       @NonNull Context context,
       @NonNull TextureRegistry.SurfaceProducer surfaceProducer,
       @NonNull FeedPlayerPool.Options options,
+      @NonNull AudioOutputWarmer audioOutput,
       @NonNull Events events) {
     this.id = id;
     this.context = context;
@@ -163,9 +164,7 @@ final class PooledPlayer
         new ExoPlayer.Builder(
                 context,
                 new FeedRenderersFactory(
-                    context,
-                    /* givesUpOnHungDecoder= */ () -> !hasReplacedDecoder,
-                    new FeedAudioTracks()),
+                    context, /* givesUpOnHungDecoder= */ () -> !hasReplacedDecoder, audioOutput),
                 mediaSources,
                 new DefaultTrackSelector(context, trackSelections),
                 loadControl,
@@ -181,6 +180,7 @@ final class PooledPlayer
     player.setAudioAttributes(
         new AudioAttributes.Builder().setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
         /* handleAudioFocus= */ true);
+    player.setAudioSessionId(audioOutput.sessionId());
     NetworkPriority.register(player);
     surfaceProducer.setCallback(this);
     player.setVideoSurface(surfaceProducer.getSurface());
@@ -418,6 +418,14 @@ final class PooledPlayer
   /** Playing with its sound on: pausing it stops the sound. */
   boolean isPlayingWithSound() {
     return player.getPlayWhenReady() && player.getVolume() > 0;
+  }
+
+  /** Whether a sound of its video plays, or waits for more of the video. */
+  boolean isSoundPlaying() {
+    return isPlayingWithSound()
+        && player.getAudioFormat() != null
+        && player.getPlaybackState() != Player.STATE_ENDED
+        && player.getPlaybackSuppressionReason() == Player.PLAYBACK_SUPPRESSION_REASON_NONE;
   }
 
   /** Frees the decoder and the buffered video, as in the background. The next play prepares again. */

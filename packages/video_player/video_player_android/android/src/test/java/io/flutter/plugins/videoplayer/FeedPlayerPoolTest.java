@@ -6,6 +6,7 @@ package io.flutter.plugins.videoplayer;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -15,6 +16,7 @@ import android.content.ComponentCallbacks2;
 import android.os.Looper;
 import android.view.Surface;
 import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
@@ -199,6 +201,51 @@ public class FeedPlayerPoolTest {
     verify(players.get(1)).prepare();
     // Out of the feed's window: it loads nothing until it is given another video.
     verify(players.get(2), never()).prepare();
+  }
+
+  @Test
+  public void allPlayersSoundPlaysInOneSession() {
+    int session = pool.audioOutput.sessionId();
+    assertNotEquals(C.AUDIO_SESSION_ID_UNSET, session);
+    for (ExoPlayer player : players) verify(player).setAudioSessionId(session);
+  }
+
+  // Back from the background, the app only plays it.
+  @Test
+  public void aVideoPlayedWithItsSoundKeepsTheOutputAwake() {
+    ExoPlayer player = players.get(0);
+    when(player.getPlayWhenReady()).thenReturn(true);
+    call("play", 0);
+    assertNull(pool.audioOutput.looper());
+
+    when(player.getVolume()).thenReturn(1f);
+    call("play", 0);
+    Shadows.shadowOf(pool.audioOutput.looper()).idle();
+    assertTrue(pool.audioOutput.isPlayingSilence());
+  }
+
+  // The sound output is kept awake for as long: it costs a quarter of a small core.
+  @Test
+  public void soundPlaysOnlyWhileAVideoWithASoundTrackPlaysUnmuted() {
+    ExoPlayer player = players.get(1);
+    when(player.getPlayWhenReady()).thenReturn(true);
+    when(player.getVolume()).thenReturn(1f);
+    assertFalse(pool.isSoundPlaying());
+
+    when(player.getAudioFormat()).thenReturn(new Format.Builder().build());
+    assertTrue(pool.isSoundPlaying());
+
+    when(player.getVolume()).thenReturn(0f);
+    assertFalse(pool.isSoundPlaying());
+
+    when(player.getVolume()).thenReturn(1f);
+    when(player.getPlaybackState()).thenReturn(Player.STATE_ENDED);
+    assertFalse(pool.isSoundPlaying());
+
+    when(player.getPlaybackState()).thenReturn(Player.STATE_READY);
+    when(player.getPlaybackSuppressionReason())
+        .thenReturn(Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS);
+    assertFalse(pool.isSoundPlaying());
   }
 
   // Left while the video on screen still loaded: the app only focuses it again, and plays it once

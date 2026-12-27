@@ -68,7 +68,7 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
   private final Function<String, Runnable> takePreload;
   private final MethodChannel channel;
   private final List<PooledPlayer> players = new ArrayList<>();
-  private final AudioOutputWarmer audioOutput = new AudioOutputWarmer();
+  @VisibleForTesting final AudioOutputWarmer audioOutput;
 
   /** The player last asked to play and not parked since, or -1: kept through a memory trim. */
   private int focusedPlayer = -1;
@@ -110,6 +110,7 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
     this.context = context;
     this.textures = textures;
     this.takePreload = takePreload;
+    audioOutput = new AudioOutputWarmer(context, this::isSoundPlaying);
     channel = new MethodChannel(messenger, CHANNEL);
     channel.setMethodCallHandler(this);
     context.registerComponentCallbacks(this);
@@ -186,6 +187,7 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
       case "play":
         focusedPlayer = player.id;
         player.play();
+        if (player.isPlayingWithSound()) audioOutput.keepAwake();
         result.success(null);
         return;
       case "focus":
@@ -361,7 +363,20 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
   @NonNull
   private PooledPlayer newPlayer(int id, @NonNull Options options) {
     return new PooledPlayer(
-        id, context, VideoSurfaceProducers.create(textures), options, this::onPlayerEvent);
+        id,
+        context,
+        VideoSurfaceProducers.create(textures),
+        options,
+        audioOutput,
+        this::onPlayerEvent);
+  }
+
+  @VisibleForTesting
+  boolean isSoundPlaying() {
+    for (PooledPlayer player : players) {
+      if (player.isSoundPlaying()) return true;
+    }
+    return false;
   }
 
   @SuppressWarnings("unchecked")
