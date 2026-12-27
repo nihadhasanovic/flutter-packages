@@ -464,7 +464,10 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
             Throwable error = null;
             try {
               PlaylistMemory.prefetchInTurn(
-                  network, Uri.parse(uri), NetworkPriority.isAnyPlaying());
+                  network,
+                  Uri.parse(uri),
+                  ExactHlsSegmentDownloader.bitrateEstimate(flutterState.applicationContext),
+                  NetworkPriority::isAnyPlaying);
             } catch (Exception e) {
               error = e;
             }

@@ -20,6 +20,7 @@ import androidx.media3.datasource.TransferListener;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -28,6 +29,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -38,6 +40,15 @@ public final class PlaylistMemoryTest {
   private static final Uri MASTER = Uri.parse("https://cdn.example/abc.m3u8");
   private static final Uri V720 = Uri.parse("https://cdn.example/abc_720.m3u8");
   private static final Uri V360 = Uri.parse("https://cdn.example/abc_360.m3u8");
+  private static final Uri S720 = Uri.parse("https://cdn.example/abc_720_1.ts");
+  private static final Uri S360 = Uri.parse("https://cdn.example/abc_360_1.ts");
+
+  /** Bandwidth estimates that the 720 variant fits, and that it doesn't. */
+  private static final long FAST = 10_000_000;
+
+  private static final long SLOW = 1_000_000;
+
+  private static final long FAST_NETWORK = NetworkPriority.FAST_NETWORK_BPS;
 
   /** Serves fixed bodies by URI and records what was opened. */
   private static final class FakeNetwork implements DataSource {
@@ -45,6 +56,14 @@ public final class PlaylistMemoryTest {
     final List<DataSpec> opened = new ArrayList<>();
     private byte[] body;
     private int position;
+
+    List<Uri> openedUris() {
+      List<Uri> uris = new ArrayList<>();
+      for (DataSpec spec : opened) {
+        uris.add(spec.uri);
+      }
+      return uris;
+    }
 
     @Override
     public void addTransferListener(@NonNull TransferListener transferListener) {}
@@ -95,6 +114,34 @@ public final class PlaylistMemoryTest {
   @Test
   public void prefetchKeepsTheMultivariantAndEveryMediaPlaylistFlaggedForTheMeter()
       throws IOException {
+    FakeNetwork network = networkWithTwoVariants();
+
+    PlaylistMemory.prefetch(() -> network, MASTER, FAST);
+
+    assertArrayEquals(network.bodies.get(MASTER), PlaylistMemory.get(MASTER));
+    assertArrayEquals(network.bodies.get(V720), PlaylistMemory.get(V720));
+    assertArrayEquals(network.bodies.get(V360), PlaylistMemory.get(V360));
+    assertEquals(4, network.opened.size());
+    for (DataSpec spec : network.opened) {
+      assertTrue(spec.isFlagSet(DataSpec.FLAG_MIGHT_NOT_USE_FULL_NETWORK_SPEED));
+    }
+  }
+
+  @Test
+  public void prefetchAsksForOneByteOfTheFirstSegmentOfTheVariantPlayed() throws IOException {
+    FakeNetwork fast = networkWithTwoVariants();
+    PlaylistMemory.prefetch(() -> fast, MASTER, FAST);
+    assertEquals(Arrays.asList(MASTER, V720, S720, V360), fast.openedUris());
+    assertEquals(0, fast.opened.get(2).position);
+    assertEquals(1, fast.opened.get(2).length);
+
+    PlaylistMemory.clear();
+    FakeNetwork slow = networkWithTwoVariants();
+    PlaylistMemory.prefetch(() -> slow, MASTER, SLOW);
+    assertEquals(Arrays.asList(MASTER, V360, S360, V720), slow.openedUris());
+  }
+
+  private static FakeNetwork networkWithTwoVariants() {
     FakeNetwork network = new FakeNetwork();
     network.bodies.put(
         MASTER,
@@ -104,18 +151,17 @@ public final class PlaylistMemoryTest {
                 + "abc_720.m3u8\n"
                 + "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=360x640,CODECS=\"avc1.64001f,mp4a.40.2\"\n"
                 + "abc_360.m3u8\n"));
-    network.bodies.put(V720, bytes("#EXTM3U\n#EXT-X-TARGETDURATION:2\n"));
-    network.bodies.put(V360, bytes("#EXTM3U\n#EXT-X-TARGETDURATION:3\n"));
-
-    PlaylistMemory.prefetch(() -> network, MASTER);
-
-    assertArrayEquals(network.bodies.get(MASTER), PlaylistMemory.get(MASTER));
-    assertArrayEquals(network.bodies.get(V720), PlaylistMemory.get(V720));
-    assertArrayEquals(network.bodies.get(V360), PlaylistMemory.get(V360));
-    assertEquals(3, network.opened.size());
-    for (DataSpec spec : network.opened) {
-      assertTrue(spec.isFlagSet(DataSpec.FLAG_MIGHT_NOT_USE_FULL_NETWORK_SPEED));
+    for (String variant : new String[] {"720", "360"}) {
+      network.bodies.put(
+          Uri.parse("https://cdn.example/abc_" + variant + ".m3u8"),
+          bytes(
+              "#EXTM3U\n#EXT-X-TARGETDURATION:2\n"
+                  + ("#EXTINF:2,\nabc_" + variant + "_1.ts\n")
+                  + ("#EXTINF:2,\nabc_" + variant + "_2.ts\n")));
+      network.bodies.put(
+          Uri.parse("https://cdn.example/abc_" + variant + "_1.ts"), bytes("segment"));
     }
+    return network;
   }
 
   @Test
@@ -123,7 +169,7 @@ public final class PlaylistMemoryTest {
     FakeNetwork network = new FakeNetwork();
     network.bodies.put(MASTER, bytes("<html>Sign in to the Wi-Fi</html>"));
 
-    assertThrows(IOException.class, () -> PlaylistMemory.prefetch(() -> network, MASTER));
+    assertThrows(IOException.class, () -> PlaylistMemory.prefetch(() -> network, MASTER, FAST));
 
     assertNull(PlaylistMemory.get(MASTER));
   }
@@ -153,27 +199,37 @@ public final class PlaylistMemoryTest {
 
   @Test
   public void prefetchesRunTogetherWhileNoVideoPlaysAndOneAtATimeWhileOneDoes() throws Exception {
-    assertEquals(2, mostPrefetchesOpenAtOnce(false));
-    assertEquals(1, mostPrefetchesOpenAtOnce(true));
+    assertEquals(16, mostPrefetchesOpenAtOnce(20, FAST_NETWORK, () -> false));
+    assertEquals(4, mostPrefetchesOpenAtOnce(20, FAST_NETWORK - 1, () -> false));
+    assertEquals(1, mostPrefetchesOpenAtOnce(3, FAST_NETWORK, () -> true));
+  }
+
+  @Test
+  public void prefetchesInLineRunTogetherOnceTheVideoStops() throws Exception {
+    long start = System.nanoTime();
+    // It stops while the first one loads and the second is next in line.
+    BooleanSupplier videoPlaying = () -> System.nanoTime() - start < 100_000_000L;
+    assertEquals(3, mostPrefetchesOpenAtOnce(5, FAST_NETWORK, videoPlaying));
   }
 
   /**
-   * Starts two prefetches of a media playlist each, on two threads, through a network that holds
-   * each request open 200 ms, and returns how many requests were open at once.
+   * Starts {@code count} prefetches of a media playlist each, all at once, through a network that
+   * holds each request open 200 ms, and returns how many requests were open at once.
    */
-  private static int mostPrefetchesOpenAtOnce(boolean videoPlaying) throws Exception {
+  private static int mostPrefetchesOpenAtOnce(
+      int count, long bitrateEstimate, BooleanSupplier videoPlaying) throws Exception {
     AtomicInteger open = new AtomicInteger();
     AtomicInteger most = new AtomicInteger();
     DataSource.Factory network = () -> new SlowNetwork(open, most);
-    ExecutorService threads = Executors.newFixedThreadPool(2);
+    ExecutorService threads = Executors.newFixedThreadPool(count);
     try {
       List<Future<?>> done = new ArrayList<>();
-      for (String name : new String[] {"a", "b"}) {
-        Uri uri = Uri.parse("https://cdn.example/" + name + ".m3u8");
+      for (int i = 0; i < count; i++) {
+        Uri uri = Uri.parse("https://cdn.example/" + i + ".m3u8");
         done.add(
             threads.submit(
                 () -> {
-                  PlaylistMemory.prefetchInTurn(network, uri, videoPlaying);
+                  PlaylistMemory.prefetchInTurn(network, uri, bitrateEstimate, videoPlaying);
                   return null;
                 }));
       }

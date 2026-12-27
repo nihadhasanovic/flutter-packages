@@ -10,11 +10,13 @@ import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.C;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.common.util.UriUtil;
 import androidx.media3.datasource.ByteArrayDataSource;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSourceUtil;
 import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.TransferListener;
+import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist;
 import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist;
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylist;
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParser;
@@ -24,6 +26,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
 /**
  * HLS playlists fetched ahead for videos further away than the segment prefetch reaches, so a
@@ -45,27 +49,49 @@ final class PlaylistMemory {
       };
 
   /**
-   * Prefetches run at once while no video plays: a profile grid at rest asks for a dozen videos'
-   * playlists, and on a CDN miss each request waits ~200 ms for a few hundred bytes.
+   * Prefetches run at once on a fast network while no video plays: as many as a profile's grid
+   * shows clips. A clip's playlists and its segment's byte take ~1 s on CDN misses, and with four
+   * at once two in eight clips tapped 2 s after the grid came to rest had had their turn (S26).
    */
-  static final int SLOTS = 4;
+  static final int SLOTS = 16;
+
+  /** The same on a slow network, where they would hold up the covers of the grid's clips. */
+  private static final int SLOW_NETWORK_SLOTS = 4;
 
   private static final Semaphore slots = new Semaphore(SLOTS, true);
+
+  /** Held by the next prefetch in line: the others see what plays when their turn comes. */
+  private static final ReentrantLock nextInLine = new ReentrantLock(true);
 
   private PlaylistMemory() {}
 
   /**
-   * {@link #prefetch}, up to {@link #SLOTS} at once while {@code videoPlaying} is false, and one at
-   * a time while it is true, so a playing video never shares the network with more of them. Blocks:
-   * call off the main thread.
+   * {@link #prefetch}, several at once while no video plays, and one at a time while {@code
+   * videoPlaying} says that one does, so a playing video never shares the network with more of
+   * them. Blocks: call off the main thread.
    */
   static void prefetchInTurn(
-      @NonNull DataSource.Factory network, @NonNull Uri uri, boolean videoPlaying)
+      @NonNull DataSource.Factory network,
+      @NonNull Uri uri,
+      long bitrateEstimate,
+      @NonNull BooleanSupplier videoPlaying)
       throws IOException, InterruptedException {
-    int taken = videoPlaying ? SLOTS : 1;
-    slots.acquire(taken);
+    int taken;
+    nextInLine.lockInterruptibly();
     try {
-      prefetch(network, uri);
+      if (videoPlaying.getAsBoolean()) {
+        taken = SLOTS;
+      } else if (bitrateEstimate < NetworkPriority.FAST_NETWORK_BPS) {
+        taken = SLOTS / SLOW_NETWORK_SLOTS;
+      } else {
+        taken = 1;
+      }
+      slots.acquire(taken);
+    } finally {
+      nextInLine.unlock();
+    }
+    try {
+      prefetch(network, uri, bitrateEstimate);
     } finally {
       slots.release(taken);
     }
@@ -89,32 +115,75 @@ final class PlaylistMemory {
 
   /**
    * Fetches the playlist at {@code uri} and, when it is a multivariant one, every media playlist
-   * it lists. The requests are flagged so the bandwidth meter skips them: a body of a few hundred
+   * it lists: first the one played at {@code bitrateEstimate}, whose first segment the CDN is made
+   * to load. The requests are flagged so the bandwidth meter skips them: a body of a few hundred
    * bytes is a noisy sample that could move the variant ABR picks. Blocks: call off the main
    * thread.
    */
-  static void prefetch(@NonNull DataSource.Factory network, @NonNull Uri uri) throws IOException {
+  static void prefetch(
+      @NonNull DataSource.Factory network, @NonNull Uri uri, long bitrateEstimate)
+      throws IOException {
     DataSource source = network.createDataSource();
-    byte[] playlist = fetch(source, uri);
-    HlsPlaylist parsed = new HlsPlaylistParser().parse(uri, new ByteArrayInputStream(playlist));
-    put(uri, playlist);
-    if (parsed instanceof HlsMultivariantPlaylist) {
-      List<Uri> mediaPlaylists = ((HlsMultivariantPlaylist) parsed).mediaPlaylistUrls;
+    HlsPlaylist playlist = fetchPlaylist(source, uri);
+    if (playlist instanceof HlsMediaPlaylist) {
+      loadIntoCdn(source, (HlsMediaPlaylist) playlist);
+    } else if (playlist instanceof HlsMultivariantPlaylist) {
+      List<Uri> mediaPlaylists =
+          PlayedVariantFirst.reorder(
+                  (HlsMultivariantPlaylist) playlist, bitrateEstimate, /* cachedSegments= */ null)
+              .mediaPlaylistUrls;
       for (Uri mediaPlaylist : mediaPlaylists) {
-        if (get(mediaPlaylist) == null) {
-          put(mediaPlaylist, fetch(source, mediaPlaylist));
+        if (get(mediaPlaylist) != null) {
+          continue;
+        }
+        HlsPlaylist fetched = fetchPlaylist(source, mediaPlaylist);
+        if (mediaPlaylist.equals(mediaPlaylists.get(0))) {
+          loadIntoCdn(source, (HlsMediaPlaylist) fetched);
         }
       }
     }
   }
 
-  private static byte[] fetch(DataSource source, Uri uri) throws IOException {
+  /**
+   * Asks for the first byte of {@code playlist}'s first segment: a CDN that has not got the file
+   * loads it for that, and the player that comes for it later waits less. Deep in profiles' grids
+   * the CDN had one clip in three; the first 160 KB of the others took 372 ms (p50), and 39 ms for
+   * six in seven of them with a byte asked for 3 s before (200 clips, Galaxy S26).
+   */
+  private static void loadIntoCdn(DataSource source, HlsMediaPlaylist playlist)
+      throws IOException {
+    if (playlist.segments.isEmpty()) {
+      return;
+    }
+    HlsMediaPlaylist.Segment first = playlist.segments.get(0);
+    Uri uri = UriUtil.resolveToUri(playlist.baseUri, first.url);
+    fetch(
+        source,
+        new DataSpec.Builder()
+            .setUri(uri)
+            .setPosition(first.byteRangeOffset)
+            .setLength(1)
+            .setFlags(DataSpec.FLAG_MIGHT_NOT_USE_FULL_NETWORK_SPEED)
+            .build());
+  }
+
+  /** Fetches the playlist at {@code uri} and keeps it, unless the answer is no playlist. */
+  private static HlsPlaylist fetchPlaylist(DataSource source, Uri uri) throws IOException {
+    byte[] playlist =
+        fetch(
+            source,
+            new DataSpec.Builder()
+                .setUri(uri)
+                .setFlags(DataSpec.FLAG_ALLOW_GZIP | DataSpec.FLAG_MIGHT_NOT_USE_FULL_NETWORK_SPEED)
+                .build());
+    HlsPlaylist parsed = new HlsPlaylistParser().parse(uri, new ByteArrayInputStream(playlist));
+    put(uri, playlist);
+    return parsed;
+  }
+
+  private static byte[] fetch(DataSource source, DataSpec dataSpec) throws IOException {
     try {
-      source.open(
-          new DataSpec.Builder()
-              .setUri(uri)
-              .setFlags(DataSpec.FLAG_ALLOW_GZIP | DataSpec.FLAG_MIGHT_NOT_USE_FULL_NETWORK_SPEED)
-              .build());
+      source.open(dataSpec);
       return DataSourceUtil.readToEnd(source);
     } finally {
       DataSourceUtil.closeQuietly(source);

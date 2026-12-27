@@ -303,6 +303,28 @@ public final class HeldLoadGateTest {
   }
 
   @Test
+  public void aFocusedPausedPlayerCountsAsPlayingAtOnce() {
+    ExoPlayer player = mock(ExoPlayer.class);
+    when(player.getPlayWhenReady()).thenReturn(false);
+    NetworkPriority.register(player);
+    try {
+      shadowOf(Looper.getMainLooper()).idle();
+      assertFalse(NetworkPriority.isAnyPlaying());
+
+      NetworkPriority.setFocused(player, true);
+      assertTrue(NetworkPriority.isAnyPlaying());
+      shadowOf(Looper.getMainLooper()).idleFor(NetworkPriority.SAMPLE_INTERVAL_MS, TimeUnit.MILLISECONDS);
+      assertTrue(NetworkPriority.isAnyPlaying());
+
+      NetworkPriority.setFocused(player, false);
+      shadowOf(Looper.getMainLooper()).idleFor(NetworkPriority.SAMPLE_INTERVAL_MS, TimeUnit.MILLISECONDS);
+      assertFalse(NetworkPriority.isAnyPlaying());
+    } finally {
+      unregister(player);
+    }
+  }
+
+  @Test
   public void aFocusedPausedPlayerShortOfBufferIsStarved() {
     ExoPlayer player = mock(ExoPlayer.class);
     when(player.getPlayWhenReady()).thenReturn(false);

@@ -134,6 +134,7 @@ final class NetworkPriority {
   static void setFocused(@NonNull ExoPlayer player, boolean isFocused) {
     if (isFocused) {
       focused = player;
+      playing = true;
     } else if (focused == player) {
       focused = null;
     }
@@ -154,7 +155,7 @@ final class NetworkPriority {
     return fastNetwork;
   }
 
-  /** Whether a video is playing or about to (a player set to play). Any thread. */
+  /** Whether a video is playing or about to (a player set to play, or focused). Any thread. */
   static boolean isAnyPlaying() {
     return playing;
   }
@@ -294,7 +295,7 @@ final class NetworkPriority {
       if (!anyNeighbourNotReady && isNeighbourNotReady(player.getPlayWhenReady(), state)) {
         anyNeighbourNotReady = true;
       }
-      if (player.getPlayWhenReady()) {
+      if (player.getPlayWhenReady() || player == focused) {
         anyPlaying = true;
       }
     }
