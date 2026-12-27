@@ -587,12 +587,8 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
   }
   AVPlayerItem *item = _player.currentItem;
   if (!_hasBufferConfiguration || !_player.automaticallyWaitsToMinimizeStalling || _seekCount > 0 ||
-      item.status != AVPlayerItemStatusReadyToPlay || _player.externalPlaybackActive) {
-    return NO;
-  }
-  // AVPlayer renews the loaded ranges only twice a second. A video that just became ready often has
-  // none yet, with its first second there.
-  if (!item.playbackLikelyToKeepUp && [self secondsLoadedAhead] < 1) {
+      item.status != AVPlayerItemStatusReadyToPlay || _player.externalPlaybackActive ||
+      [self secondsLoadedAhead] < 1) {
     return NO;
   }
 #if TARGET_OS_IOS

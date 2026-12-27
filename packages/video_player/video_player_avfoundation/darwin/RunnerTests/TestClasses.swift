@@ -49,13 +49,6 @@ final class TimedStartPlayer: AVPlayer, @unchecked Sendable {
   }
 }
 
-/// A video whose loaded ranges AVPlayer has not renewed yet.
-final class ItemWithoutLoadedRanges: AVPlayerItem, @unchecked Sendable {
-  var keepsUp = false
-  override var loadedTimeRanges: [NSValue] { [] }
-  override var isPlaybackLikelyToKeepUp: Bool { keepsUp }
-}
-
 final class TestAsset: NSObject, FVPAVAsset {
   let duration: CMTime
   let tracks: [AVAssetTrack]?
