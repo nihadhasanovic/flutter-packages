@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import AVFoundation
+import Network
 import Testing
 #if canImport(video_player_avfoundation_objc)
   import video_player_avfoundation_objc
@@ -357,6 +358,44 @@ final class LineLog: @unchecked Sendable {
   private var kept: [String] = []
   var lines: [String] { lock.withLock { kept } }
   func add(_ line: String) { lock.withLock { kept.append(line) } }
+}
+
+/// A server on this device, which answers the requests for the paths in `answers`, each after its
+/// delay in seconds.
+final class StubServer {
+  let requestedPaths = LineLog()
+  let port: UInt16
+  private let listener: NWListener
+
+  init(answers: [String: (delay: Double, body: String)] = [:]) throws {
+    let parameters = NWParameters.tcp
+    parameters.requiredInterfaceType = .loopback
+    listener = try NWListener(using: parameters)
+    listener.newConnectionHandler = { [requestedPaths] connection in
+      connection.start(queue: .global())
+      connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, _, _ in
+        let words = String(decoding: data ?? Data(), as: UTF8.self).split(separator: " ")
+        let path = words.count > 1 ? String(words[1]) : ""
+        requestedPaths.add(path)
+        guard let answer = answers[path] else { return }
+        let response =
+          "HTTP/1.1 200 OK\r\nContent-Length: \(answer.body.utf8.count)\r\n"
+          + "Connection: close\r\n\r\n\(answer.body)"
+        DispatchQueue.global().asyncAfter(deadline: .now() + answer.delay) {
+          connection.send(
+            content: Data(response.utf8), contentContext: .finalMessage,
+            completion: .contentProcessed { _ in })
+        }
+      }
+    }
+    let listens = DispatchSemaphore(value: 0)
+    listener.stateUpdateHandler = { if $0 == .ready { listens.signal() } }
+    listener.start(queue: .global())
+    listens.wait()
+    port = try #require(listener.port).rawValue
+  }
+
+  deinit { listener.cancel() }
 }
 
 /// A prefetch whose cancel blocks, as one that meets a finishing download does.

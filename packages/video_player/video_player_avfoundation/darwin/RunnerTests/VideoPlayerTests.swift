@@ -964,41 +964,31 @@ private let hlsAudioTestURI =
       handler?(request)
     }
     try start(server)
-    // Longer than the cache manager waits for an answer.
     try await Task.sleep(nanoseconds: 200_000_000)
     return requests.lines
   }
 
-  /// The requests the cache manager begins itself once the cache server asks for the file at `path`,
-  /// which the CDN's edge answers at once if it holds the file.
-  private func requestsBegun(by path: String, edgeHoldsIt: Bool = false) async throws -> [String] {
+  /// The requests the cache manager begins itself when the cache server asks for the file at `path`.
+  private func requestsBegun(by path: String) async throws -> [String] {
     let requests = try await requests { server in
       let request = NSMutableURLRequest(
         url: try #require(URL(string: "http://127.0.0.1:9\(path)")))
       server.requestHandler?(request)
-      if edgeHoldsIt {
-        server.metricsHandler?(
-          URLSession.shared, StubDownload(request: request as URLRequest, byteCount: 565),
-          StubDownloadMetrics(seconds: 0.03))
-      }
     }
     return Array(requests.dropFirst())
   }
 
-  private func startOfSegment(_ path: String) -> [String] {
-    ["\(path) bytes=0-0", "\(path) bytes=1048576-1048576"]
-  }
-
-  @Test func theFilesOfAVideoTheEdgeDoesNotHoldAreAskedForTogether() async throws {
+  @Test func theFilesOfAVideoAreAskedForTogether() async throws {
     let cacheManager = VideoPlayerCacheManager()
     VideoPlayerCacheManager.cacheServerStartQueue.sync {}
 
     let clipA = "/clips/clip-a"
     #expect(
       try await requestsBegun(by: "\(clipA)/clip-a.m3u8")
-        == ["\(clipA)/720p/clip-a_720.m3u8"] + startOfSegment("\(clipA)/720p/clip-a_720_00001.ts")
-        + ["\(clipA)/clip-a_720.m3u8"] + startOfSegment("\(clipA)/clip-a_720_00001.ts"))
-    #expect(try await requestsBegun(by: "\(clipA)/clip-a.m3u8", edgeHoldsIt: true).isEmpty)
+        == [
+          "\(clipA)/720p/clip-a_720.m3u8", "\(clipA)/720p/clip-a_720_00001.ts",
+          "\(clipA)/clip-a_720.m3u8", "\(clipA)/clip-a_720_00001.ts",
+        ])
     #expect(try await requestsBegun(by: "\(clipA)/720p/clip-a_720.m3u8").isEmpty)
     #expect(try await requestsBegun(by: "\(clipA)/clip-a_720.m3u8").isEmpty)
     #expect(try await requestsBegun(by: "\(clipA)/clip-a_720_00001.ts").isEmpty)
@@ -1011,13 +1001,101 @@ private let hlsAudioTestURI =
     // looked for there and where the video before it had them.
     #expect(
       try await requestsBegun(by: "/clips/clip-b/540p/index.m3u8")
-        == startOfSegment("/clips/clip-b/540p/00001.ts"))
+        == ["/clips/clip-b/540p/00001.ts"])
     let clipC = "/clips/clip-c"
     #expect(
       try await requestsBegun(by: "\(clipC)/clip-c.m3u8")
-        == ["\(clipC)/540p/index.m3u8"] + startOfSegment("\(clipC)/540p/00001.ts")
-        + ["\(clipC)/clip-c_720.m3u8"] + startOfSegment("\(clipC)/clip-c_720_00001.ts"))
+        == [
+          "\(clipC)/540p/index.m3u8", "\(clipC)/540p/00001.ts",
+          "\(clipC)/clip-c_720.m3u8", "\(clipC)/clip-c_720_00001.ts",
+        ])
     withExtendedLifetime(cacheManager) {}
+  }
+
+  /// The paths of the downloads that end while `work` runs, sorted.
+  private func downloadsEnded(during work: () async throws -> Void) async throws -> [String] {
+    let server = SJMediaCacheServer.shared()
+    let handler = server.metricsHandler
+    defer { server.metricsHandler = handler }
+    let ended = LineLog()
+    server.metricsHandler = { session, task, metrics in
+      ended.add(task.originalRequest?.url?.path ?? "")
+      handler?(session, task, metrics)
+    }
+    try await work()
+    return ended.lines.sorted()
+  }
+
+  private func listeningCacheManager() throws -> VideoPlayerCacheManager {
+    let cacheManager = VideoPlayerCacheManager()
+    cacheManager.setEnableCache(
+      true, cacheDirectory: NSTemporaryDirectory(), maxCacheBytes: 0, maxFileBytes: 0)
+    _ = cacheManager.resolvedURL(for: try #require(URL(string: hlsTestURI)))
+    VideoPlayerCacheManager.cacheServerStartQueue.sync {}
+    return cacheManager
+  }
+
+  @Test func aPreloadGoesOnWithTheDownloadsBegunAheadOfIt() async throws {
+    let cacheManager = try listeningCacheManager()
+    let clip = "/clips/clip-e"
+    let segment = "\(clip)/720p/clip-e_720_00001.ts"
+    // The files beside the master playlist get no answer: only their being dropped ends them.
+    let origin = try StubServer(answers: [
+      "\(clip)/clip-e.m3u8": (
+        0.3, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\n720p/clip-e_720.m3u8\n"
+      ),
+      "\(clip)/720p/clip-e_720.m3u8": (
+        0,
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nclip-e_720_00001.ts\n#EXT-X-ENDLIST\n"
+      ),
+      segment: (0.5, "segment"),
+    ])
+    let url = "http://127.0.0.1:\(origin.port)\(clip)/clip-e.m3u8"
+
+    let ended = try await downloadsEnded {
+      let error: Error? = await withCheckedContinuation { continuation in
+        cacheManager.preloadURL(url, segmentCount: 1, httpHeaders: [:]) {
+          continuation.resume(returning: $0)
+        }
+      }
+      #expect(error == nil)
+      try await Task.sleep(nanoseconds: 100_000_000)
+    }
+
+    #expect(
+      SJMediaCacheServer.shared().isFullyStoredAsset(for: try #require(URL(string: url))))
+    let paths = [
+      "\(clip)/720p/clip-e_720.m3u8", segment, "\(clip)/clip-e.m3u8", "\(clip)/clip-e_720.m3u8",
+      "\(clip)/clip-e_720_00001.ts",
+    ]
+    #expect(origin.requestedPaths.lines.sorted() == paths)
+    #expect(ended == paths)
+  }
+
+  @Test func downloadsBegunAheadOfAVideoThatIsLeftEndAndStoreNothing() async throws {
+    let cacheManager = try listeningCacheManager()
+    let clip = "/clips/clip-f"
+    // Without its master playlist the cache server never asks for the other files.
+    let origin = try StubServer(answers: [
+      "\(clip)/720p/clip-f_720_00001.ts": (0, String(repeating: "segment", count: 10_000))
+    ])
+    let url = "http://127.0.0.1:\(origin.port)\(clip)/clip-f.m3u8"
+    let storedBytes = SJMediaCacheServer.shared().countOfBytesAllCaches
+
+    let ended = try await downloadsEnded {
+      cacheManager.preloadURL(url, segmentCount: 1, httpHeaders: [:]) { _ in }
+      try await Task.sleep(nanoseconds: 300_000_000)
+      cacheManager.cancelPreload(forURL: url)
+      // Longer than the downloads wait for the cache server.
+      try await Task.sleep(nanoseconds: 2_200_000_000)
+    }
+
+    #expect(
+      ended == [
+        "\(clip)/720p/clip-f_720.m3u8", "\(clip)/720p/clip-f_720_00001.ts",
+        "\(clip)/clip-f.m3u8", "\(clip)/clip-f_720.m3u8", "\(clip)/clip-f_720_00001.ts",
+      ])
+    #expect(SJMediaCacheServer.shared().countOfBytesAllCaches == storedBytes)
   }
 
   /// The CDN keeps a copy of a file for each kind of encoding asked for.
