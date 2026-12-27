@@ -123,6 +123,29 @@ public final class PrefetchFragmentsTest {
     }
   }
 
+  /** Asked for whole, the CDN did not have it, and its first byte took ten times as long. */
+  @Test
+  public void aBigSegmentTheCdnWasAskedForAheadIsAskedForInParts() throws Exception {
+    int size = (int) FirstMebibyteDataSource.MEBIBYTE + 1000;
+    FirstMebibyteDataSourceTest.FakeServer network =
+        new FirstMebibyteDataSourceTest.FakeServer(size);
+    PlaylistMemory.setInCdn(SEGMENT);
+    try {
+      new CacheWriter(
+              VideoPlayerPlugin.prefetchCacheDataSourceFactory(cache, () -> network)
+                  .createDataSourceForDownloading(),
+              ExactHlsSegmentDownloader.segmentDataSpec(SEGMENT, 0, C.LENGTH_UNSET),
+              null,
+              null)
+          .cache();
+    } finally {
+      PlaylistMemory.clear();
+    }
+
+    assertEquals(Arrays.asList("0-1048576", "1048576-" + size), network.asked);
+    assertEquals(size, cache.getCachedBytes(SEGMENT.toString(), 0, C.LENGTH_UNSET));
+  }
+
   /** A player that waits for the prefetch's next file waits for less of it on a slow network. */
   @Test
   public void theFilesAreSmallerOnASlowNetwork() throws Exception {

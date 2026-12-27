@@ -597,8 +597,9 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
    * or {@link #SLOW_NETWORK_FRAGMENT_BYTES} ones.
    * No explicit CacheKeyFactory - defaults to URI-based keys, same as
    * CacheDataSourceFactory.createDataSource() (which also passes a null factory), so preload and
-   * playback resolve to identical cache keys. Playlists fetched ahead ({@link PlaylistMemory}) come
-   * from memory instead of the network, as a player's do.
+   * playback resolve to identical cache keys. As for a player, playlists fetched ahead ({@link
+   * PlaylistMemory}) come from memory instead of the network, and a segment the CDN was asked for
+   * ahead is asked for in the parts it then has ({@link FirstMebibyteDataSource}).
    */
   @VisibleForTesting
   @OptIn(markerClass = UnstableApi.class)
@@ -607,7 +608,9 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
     return new CacheDataSource.Factory()
         .setCache(cache)
         .setUpstreamDataSourceFactory(
-            () -> new PlaylistMemory.ServingDataSource(network.createDataSource()))
+            () ->
+                new PlaylistMemory.ServingDataSource(
+                    new FirstMebibyteDataSource(network.createDataSource())))
         .setCacheWriteDataSinkFactory(
             () ->
                 new CacheDataSink(

@@ -33,7 +33,7 @@ public final class FirstMebibyteDataSourceTest {
   private static final int MEBIBYTE = (int) FirstMebibyteDataSource.MEBIBYTE;
 
   /** A server that answers a range as one, over a player's HTTP data source. */
-  private static final class FakeServer implements DataSource {
+  static final class FakeServer implements DataSource {
     final byte[] file;
     final List<String> asked = new ArrayList<>();
     private int position;
