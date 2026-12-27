@@ -351,6 +351,14 @@ final class StubTexture: NSObject, FlutterTexture {
   }
 }
 
+/// Keeps lines that come from any thread.
+final class LineLog: @unchecked Sendable {
+  private let lock = NSLock()
+  private var kept: [String] = []
+  var lines: [String] { lock.withLock { kept } }
+  func add(_ line: String) { lock.withLock { kept.append(line) } }
+}
+
 /// A prefetch whose cancel blocks, as one that meets a finishing download does.
 final class BlockedPrefetchTask: NSObject, @unchecked Sendable {
   let cancelStarted = DispatchSemaphore(value: 0)

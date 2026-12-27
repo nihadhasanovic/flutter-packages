@@ -952,6 +952,74 @@ private let hlsAudioTestURI =
     #expect(cacheManager.resolvedURL(for: url).host == "127.0.0.1")
   }
 
+  /// The requests that begin with `start` and in the time after it.
+  private func requests(after start: (SJMediaCacheServer) throws -> Void) async throws -> [String] {
+    let server = SJMediaCacheServer.shared()
+    let handler = server.requestHandler
+    defer { server.requestHandler = handler }
+    let requests = LineLog()
+    server.requestHandler = { request in
+      let range = request.value(forHTTPHeaderField: "Range").map { " \($0)" } ?? ""
+      requests.add((request.url?.path ?? "") + range)
+      handler?(request)
+    }
+    try start(server)
+    // Longer than the cache manager waits for an answer.
+    try await Task.sleep(nanoseconds: 200_000_000)
+    return requests.lines
+  }
+
+  /// The requests the cache manager begins itself once the cache server asks for the file at `path`,
+  /// which the CDN's edge answers at once if it holds the file.
+  private func requestsBegun(by path: String, edgeHoldsIt: Bool = false) async throws -> [String] {
+    let requests = try await requests { server in
+      let request = NSMutableURLRequest(
+        url: try #require(URL(string: "http://127.0.0.1:9\(path)")))
+      server.requestHandler?(request)
+      if edgeHoldsIt {
+        server.metricsHandler?(
+          URLSession.shared, StubDownload(request: request as URLRequest, byteCount: 565),
+          StubDownloadMetrics(seconds: 0.03))
+      }
+    }
+    return Array(requests.dropFirst())
+  }
+
+  private func startOfSegment(_ path: String) -> [String] {
+    ["\(path) bytes=0-0", "\(path) bytes=1048576-1048576"]
+  }
+
+  @Test func theFilesOfAVideoTheEdgeDoesNotHoldAreAskedForTogether() async throws {
+    let cacheManager = VideoPlayerCacheManager()
+    VideoPlayerCacheManager.cacheServerStartQueue.sync {}
+
+    let clipA = "/clips/clip-a"
+    #expect(
+      try await requestsBegun(by: "\(clipA)/clip-a.m3u8")
+        == ["\(clipA)/720p/clip-a_720.m3u8"] + startOfSegment("\(clipA)/720p/clip-a_720_00001.ts")
+        + ["\(clipA)/clip-a_720.m3u8"] + startOfSegment("\(clipA)/clip-a_720_00001.ts"))
+    #expect(try await requestsBegun(by: "\(clipA)/clip-a.m3u8", edgeHoldsIt: true).isEmpty)
+    #expect(try await requestsBegun(by: "\(clipA)/720p/clip-a_720.m3u8").isEmpty)
+    #expect(try await requestsBegun(by: "\(clipA)/clip-a_720.m3u8").isEmpty)
+    #expect(try await requestsBegun(by: "\(clipA)/clip-a_720_00001.ts").isEmpty)
+
+    // Videos named otherwise say nothing about the next one.
+    #expect(try await requestsBegun(by: "/clips/clip-a/index.m3u8").isEmpty)
+    #expect(try await requestsBegun(by: "/clips/clip-a.m3u8").isEmpty)
+
+    // Its playlist was elsewhere: the segment is asked for with it, and the next video's files are
+    // looked for there and where the video before it had them.
+    #expect(
+      try await requestsBegun(by: "/clips/clip-b/540p/index.m3u8")
+        == startOfSegment("/clips/clip-b/540p/00001.ts"))
+    let clipC = "/clips/clip-c"
+    #expect(
+      try await requestsBegun(by: "\(clipC)/clip-c.m3u8")
+        == ["\(clipC)/540p/index.m3u8"] + startOfSegment("\(clipC)/540p/00001.ts")
+        + ["\(clipC)/clip-c_720.m3u8"] + startOfSegment("\(clipC)/clip-c_720_00001.ts"))
+    withExtendedLifetime(cacheManager) {}
+  }
+
   /// The CDN keeps a copy of a file for each kind of encoding asked for.
   @Test func aPreloadAsksForTheCopiesAVPlayerAsksFor() throws {
     let cacheManager = VideoPlayerCacheManager()
