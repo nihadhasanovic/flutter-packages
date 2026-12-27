@@ -5,7 +5,6 @@
 package io.flutter.plugins.videoplayer;
 
 import android.content.Context;
-import android.media.AudioTrack;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -25,7 +24,6 @@ import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.Renderer;
 import androidx.media3.exoplayer.audio.AudioRendererEventListener;
 import androidx.media3.exoplayer.audio.AudioSink;
-import androidx.media3.exoplayer.audio.AudioTrackAudioOutputProvider;
 import androidx.media3.exoplayer.audio.DefaultAudioSink;
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter;
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
@@ -49,7 +47,7 @@ import java.util.function.BooleanSupplier;
  *   <li>A video decoder is kept between SDR videos whose colour signalling differs, and is sized
  *       for any 720p video, upright or not: Media3 otherwise makes a new decoder for the next video
  *       (50 to 77 ms each).
- *   <li>Sound goes to the low-latency output, and muted sound is not decoded ({@link
+ *   <li>Sound starts sooner ({@link FeedAudioTracks}), and muted sound is not decoded ({@link
  *       SilentStartAudioRenderer}).
  * </ul>
  */
@@ -66,14 +64,20 @@ final class FeedRenderersFactory extends DefaultRenderersFactory {
 
   @VisibleForTesting final BooleanSupplier givesUpOnHungDecoder;
 
+  private final FeedAudioTracks audioTracks;
+
   /**
    * Main thread: the pacing samples the main thread's choreographer. While {@code
    * givesUpOnHungDecoder}, asked on the playback thread, a player whose decoder hangs fails with a
    * {@link PacedVideoFrames.HungDecoderException} (from Android 13).
    */
-  FeedRenderersFactory(@NonNull Context context, @NonNull BooleanSupplier givesUpOnHungDecoder) {
+  FeedRenderersFactory(
+      @NonNull Context context,
+      @NonNull BooleanSupplier givesUpOnHungDecoder,
+      @NonNull FeedAudioTracks audioTracks) {
     super(context);
     this.givesUpOnHungDecoder = givesUpOnHungDecoder;
+    this.audioTracks = audioTracks;
   }
 
   @NonNull
@@ -101,12 +105,7 @@ final class FeedRenderersFactory extends DefaultRenderersFactory {
       int extensionRendererMode,
       @NonNull ArrayList<Renderer> out) {}
 
-  /**
-   * Sound goes to Android's low-latency output, not the deep-buffer one it gets by default: while
-   * a video has sound, its frames wait for its audio to be heard, and a reel swipe with sound took
-   * 150 to 230 ms from play to the first moving frame against 80 to 115 ms with this
-   * (Xiaomi 13 Lite).
-   */
+  @SuppressWarnings("deprecation") // See FeedAudioTracks.
   @NonNull
   @Override
   protected AudioSink buildAudioSink(
@@ -116,15 +115,7 @@ final class FeedRenderersFactory extends DefaultRenderersFactory {
     return new DefaultAudioSink.Builder(context)
         .setEnableFloatOutput(enableFloatOutput)
         .setEnableAudioOutputPlaybackParameters(enableAudioOutputPlaybackParams)
-        .setAudioOutputProvider(
-            new AudioTrackAudioOutputProvider.Builder(context)
-                .setAudioTrackBuilderModifier(
-                    (track, config) -> {
-                      if (Build.VERSION.SDK_INT >= 26) {
-                        track.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
-                      }
-                    })
-                .build())
+        .setAudioTrackProvider(audioTracks)
         .build();
   }
 

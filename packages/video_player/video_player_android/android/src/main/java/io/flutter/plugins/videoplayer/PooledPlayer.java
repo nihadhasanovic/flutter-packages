@@ -163,7 +163,9 @@ final class PooledPlayer
         new ExoPlayer.Builder(
                 context,
                 new FeedRenderersFactory(
-                    context, /* givesUpOnHungDecoder= */ () -> !hasReplacedDecoder),
+                    context,
+                    /* givesUpOnHungDecoder= */ () -> !hasReplacedDecoder,
+                    new FeedAudioTracks()),
                 mediaSources,
                 new DefaultTrackSelector(context, trackSelections),
                 loadControl,

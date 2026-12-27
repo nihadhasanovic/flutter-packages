@@ -57,7 +57,8 @@ final class PacedVideoFrames {
    * hand frames over paced. Call on the main thread.
    */
   static RenderersFactory renderersFactory(Context context) {
-    return new FeedRenderersFactory(context, /* givesUpOnHungDecoder= */ () -> false);
+    return new FeedRenderersFactory(
+        context, /* givesUpOnHungDecoder= */ () -> false, new FeedAudioTracks());
   }
 
   /** The decoder hangs: it needs a new one, on a new surface, as it still holds the old one. */
