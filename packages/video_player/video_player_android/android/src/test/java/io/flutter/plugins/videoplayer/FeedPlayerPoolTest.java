@@ -256,6 +256,19 @@ public class FeedPlayerPoolTest {
     assertEquals(List.of("firstFrame " + (generation - 1)), events(messenger));
   }
 
+  // Asked for only once the app had heard that it was ready, it stood still for ~50 ms longer.
+  @Test
+  public void aFocusedVideoStartsByItself_onlyIfTheAppSaysSo() {
+    call("prepare", load(0));
+    clearInvocations(players.get(0));
+
+    call("focus", new HashMap<>(Map.of("player", 0)));
+    verify(players.get(0), never()).play();
+
+    call("focus", new HashMap<>(Map.of("player", 0, "plays", true)));
+    verify(players.get(0)).play();
+  }
+
   @Test
   public void aVideoLoadsWithTheVolumeSentWithIt() {
     Map<String, Object> muted = load(1);

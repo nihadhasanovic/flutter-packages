@@ -189,7 +189,7 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
         result.success(null);
         return;
       case "focus":
-        player.focus();
+        player.focus(Boolean.TRUE.equals(call.argument("plays")));
         result.success(null);
         return;
       case "pause":

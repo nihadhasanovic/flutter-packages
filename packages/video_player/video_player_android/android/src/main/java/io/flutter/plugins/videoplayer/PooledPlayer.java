@@ -306,13 +306,17 @@ final class PooledPlayer
    * loads go first, as a playing video's do ({@link NetworkPriority}). Paused, it was one of
    * several players sharing the network with the previous video's segment, and showed its cover
    * meanwhile. Play, pause, park, prepare and stop end it.
+   *
+   * <p>With {@code plays}, the video starts by itself once it is ready, on the playback thread: it
+   * moved about 50 ms later when the app was told first and then asked for it (Xiaomi 13 Lite).
    */
-  void focus() {
-    if (Vpm.isEnabled()) Vpm.log("focus id=" + fileName + " pool=" + id);
+  void focus(boolean plays) {
+    if (Vpm.isEnabled()) Vpm.log("focus id=" + fileName + " pool=" + id + " plays=" + plays);
     heldLoads.land();
     NetworkPriority.setLeft(player, false);
     setFocused(true);
     prepareStoppedInBackground();
+    if (plays) player.play();
     NetworkPriority.updateTurn();
   }
 
