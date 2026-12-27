@@ -244,6 +244,10 @@ static NSInteger const FVPMaxConcurrentPrefetchCount = 2;
   // Downloads running side by side share the connection: measured alone, each of three shows a third
   // of it. So a download counts everything that arrived while it ran.
   SJMediaCacheServer.shared.requestHandler = ^(NSMutableURLRequest *request) {
+    // The CDN keeps a copy of a file for each kind of encoding asked for. AVPlayer asks with these,
+    // a preload would with others, and the player then found none of what the preload had fetched.
+    BOOL isPlaylist = [request.URL.pathExtension isEqualToString:@"m3u8"];
+    [request setValue:isPlaylist ? @"gzip" : @"identity" forHTTPHeaderField:@"Accept-Encoding"];
     typeof(self) strongSelf = weakSelf;
     if (strongSelf != nil) {
       [NSURLProtocol setProperty:@(atomic_load(&strongSelf->_receivedBytes))
