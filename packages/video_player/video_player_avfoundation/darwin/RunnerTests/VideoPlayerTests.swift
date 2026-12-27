@@ -25,7 +25,8 @@ private let mp3AudioTestURI =
 private let hlsAudioTestURI =
   "https://flutter.github.io/assets-for-api-docs/assets/videos/hls/bee_audio_only.m3u8"
 
-@MainActor struct VideoPlayerTests {
+// One at a time: the cache managers of all tests share one cache server.
+@Suite(.serialized) @MainActor struct VideoPlayerTests {
 
   @Test func blankVideoBugWithEncryptedVideoStreamAndInvertedAspectRatioBugForSomeVideoStream()
     throws
@@ -934,6 +935,19 @@ private let hlsAudioTestURI =
     startQueue.sync {}
     // Not on the Wi-Fi address, which goes away with the Wi-Fi.
     #expect(cacheManager.resolvedURL(for: url).host == "127.0.0.1")
+  }
+
+  /// The CDN keeps a copy of a file for each kind of encoding asked for.
+  @Test func aPreloadAsksForTheCopiesAVPlayerAsksFor() throws {
+    let cacheManager = VideoPlayerCacheManager()
+    VideoPlayerCacheManager.cacheServerStartQueue.sync {}
+    for (file, encoding) in [("a.m3u8", "gzip"), ("a_00001.ts", "identity")] {
+      let url = try #require(URL(string: "http://127.0.0.1:9/\(file)"))
+      let request = NSMutableURLRequest(url: url)
+      SJMediaCacheServer.shared().requestHandler?(request)
+      #expect(request.value(forHTTPHeaderField: "Accept-Encoding") == encoding)
+    }
+    withExtendedLifetime(cacheManager) {}
   }
 
   // MARK: - Throughput Estimate Tests
