@@ -30,6 +30,33 @@ static dispatch_queue_t FVPAccessLogQueue(void) {
   return queue;
 }
 
+/// How far ahead a start is set. With less, the first picture or two were skipped.
+static const NSTimeInterval FVPStartLeadTime = 0.07;
+
+#if TARGET_OS_IOS
+/// Seconds until the current output is heard: 0.01 for the speaker, more for Bluetooth and AirPlay.
+static _Atomic NSTimeInterval FVPOutputLatency;
+
+/// Keeps FVPOutputLatency up to date. Asking the audio session as a video starts blocked the main
+/// thread for 26-66 ms.
+static void FVPFollowOutputLatency(void) {
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    dispatch_queue_t queue = dispatch_queue_create("video_player.output_latency", NULL);
+    void (^update)(NSNotification *) = ^(NSNotification *notification) {
+      dispatch_async(queue, ^{
+        FVPOutputLatency = AVAudioSession.sharedInstance.outputLatency;
+      });
+    };
+    [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionRouteChangeNotification
+                                                    object:nil
+                                                     queue:nil
+                                                usingBlock:update];
+    update(nil);
+  });
+}
+#endif
+
 /// The key name for loading AVURLAsset variants property asynchronously.
 /// Note: Apple does not provide a constant for this key.
 /// AVURLAsset.variants is documented via Apple's current async-loading API docs:
@@ -103,6 +130,8 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
   BOOL _hasPlayedPastStart;
   // Tells a start's ramp apart from the ramps of later starts.
   NSUInteger _startGeneration;
+  // Seeks that have not ended yet.
+  NSUInteger _seekCount;
 }
 
 - (instancetype)initWithPlayerItem:(NSObject<FVPAVPlayerItem> *)item
@@ -187,6 +216,7 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
   // itself and the local surface is released.
   _player.allowsExternalPlayback = YES;
   _player.usesExternalPlaybackWhileExternalScreenIsActive = YES;
+  FVPFollowOutputLatency();
 #endif
 
   // Configure output. AVVideoColorPropertiesKey must be declared on the output settings (not on
@@ -509,7 +539,7 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
     // https://github.com/flutter/flutter/issues/73643
     if (_targetPlaybackSpeed) {
       [self updateRate];
-    } else {
+    } else if (![self startLoadedVideoAtRate:1.0]) {
       [_player play];
     }
   } else {
@@ -540,7 +570,55 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
     }
     speed = 1.0;
   }
-  _player.rate = speed;
+  if (![self startLoadedVideoAtRate:speed]) {
+    _player.rate = speed;
+  }
+}
+
+/// A start left to AVPlayer stands still for 0.2 s, even with the whole video loaded: it weighs its
+/// buffer first and then waits for the sound. One set for a moment moves in half that time, with
+/// picture and sound together.
+///
+/// Returns NO if the video has to start the ordinary way.
+- (BOOL)startLoadedVideoAtRate:(float)rate {
+  if (_player.timeControlStatus == AVPlayerTimeControlStatusPlaying) {
+    // Dart sends the speed again after each play, which must not start the video anew.
+    return _player.rate == rate;
+  }
+  AVPlayerItem *item = _player.currentItem;
+  if (!_hasBufferConfiguration || !_player.automaticallyWaitsToMinimizeStalling || _seekCount > 0 ||
+      item.status != AVPlayerItemStatusReadyToPlay || _player.externalPlaybackActive ||
+      [self secondsLoadedAhead] < 1) {
+    return NO;
+  }
+#if TARGET_OS_IOS
+  if (FVPOutputLatency > FVPStartLeadTime) {
+    // The sound would be heard too late for that start, and lose its first moment.
+    return NO;
+  }
+#endif
+  // AVPlayer refuses a start time while it may wait for its buffer. It waits again right after, for
+  // when the video runs out of data.
+  _player.automaticallyWaitsToMinimizeStalling = NO;
+  CMTime startTime = CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()),
+                               CMTimeMakeWithSeconds(FVPStartLeadTime, NSEC_PER_SEC));
+  [_player setRate:rate time:kCMTimeInvalid atHostTime:startTime];
+  _player.automaticallyWaitsToMinimizeStalling = YES;
+  return YES;
+}
+
+- (NSTimeInterval)secondsLoadedAhead {
+  AVPlayerItem *item = _player.currentItem;
+  NSTimeInterval now = CMTimeGetSeconds(item.currentTime);
+  NSTimeInterval ahead = 0;
+  for (NSValue *rangeValue in item.loadedTimeRanges) {
+    CMTimeRange range = rangeValue.CMTimeRangeValue;
+    // The first picture of a video can lie a little after its start.
+    if (CMTimeGetSeconds(range.start) <= now + 0.1) {
+      ahead = MAX(ahead, CMTimeGetSeconds(CMTimeRangeGetEnd(range)) - now);
+    }
+  }
+  return ahead;
 }
 
 - (void)sendFailedToLoadVideoEvent {
@@ -687,15 +765,17 @@ static const NSTimeInterval FVPStalledForwardBufferDuration = 2;
   // seekToTime will never complete, and this call will hang.
   // see issue https://github.com/flutter/flutter/issues/124475.
   CMTime tolerance = position == duration ? CMTimeMake(1, 1000) : kCMTimeZero;
+  _seekCount++;
   [_player seekToTime:targetCMTime
         toleranceBefore:tolerance
          toleranceAfter:tolerance
       completionHandler:^(BOOL completed) {
-        if (completion) {
-          dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+          self->_seekCount--;
+          if (completion) {
             completion(nil);
-          });
-        }
+          }
+        });
       }];
 }
 

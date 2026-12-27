@@ -39,6 +39,16 @@ import Testing
   }
 }
 
+/// Notes the rates of the starts that were set for a moment.
+final class TimedStartPlayer: AVPlayer, @unchecked Sendable {
+  private(set) var timedStarts: [Float] = []
+
+  override func setRate(_ rate: Float, time itemTime: CMTime, atHostTime hostClockTime: CMTime) {
+    timedStarts.append(rate)
+    super.setRate(rate, time: itemTime, atHostTime: hostClockTime)
+  }
+}
+
 final class TestAsset: NSObject, FVPAVAsset {
   let duration: CMTime
   let tracks: [AVAssetTrack]?
