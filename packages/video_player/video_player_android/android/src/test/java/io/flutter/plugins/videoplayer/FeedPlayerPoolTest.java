@@ -219,6 +219,26 @@ public class FeedPlayerPoolTest {
   }
 
   @Test
+  public void aParkedPlayer_isEmptyForItsNextVideoAndReportsNoEnd() {
+    BinaryMessenger messenger = mock(BinaryMessenger.class);
+    pool.dispose();
+    players.clear();
+    pool = newPool(messenger);
+    call("create", create());
+    call("prepare", load(0));
+    ArgumentCaptor<Player.Listener> listener = ArgumentCaptor.forClass(Player.Listener.class);
+    verify(players.get(0)).addListener(listener.capture());
+    clearInvocations(messenger);
+
+    call("park", 0);
+    listener.getValue().onPlaybackStateChanged(Player.STATE_ENDED);
+
+    verify(players.get(0)).clearMediaItems();
+    verify(players.get(0), never()).stop();
+    verify(messenger, never()).send(any(), any(), any());
+  }
+
+  @Test
   public void aVideoLoadsWithTheVolumeSentWithIt() {
     Map<String, Object> muted = load(1);
     muted.put("volume", 0.0);

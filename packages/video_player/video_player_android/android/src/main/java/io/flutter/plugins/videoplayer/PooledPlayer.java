@@ -376,6 +376,10 @@ final class PooledPlayer
     if (roleAwareLoadControl != null) {
       roleAwareLoadControl.setPreloadBufferUs(0);
     }
+    // Takes the video out here: done as the next one is loaded, flushing the decoders kept that one
+    // waiting for 25-58 ms (Xiaomi 13 Lite). The decoders and the frame on the surface stay.
+    player.clearMediaItems();
+    heldLoads.endVideo();
   }
 
   void seekTo(long positionMs) {
@@ -455,7 +459,8 @@ final class PooledPlayer
       reportReady();
       holdOnceLoaded();
     }
-    if (playbackState == Player.STATE_ENDED) {
+    // A parked player ends too, as its video is taken out.
+    if (playbackState == Player.STATE_ENDED && !isParked) {
       // Not looping, the video played to its end: the texture players' "completed".
       if (Vpm.isEnabled()) Vpm.log("completed id=" + fileName + " pool=" + id);
       events.onEvent(event("completed"));
