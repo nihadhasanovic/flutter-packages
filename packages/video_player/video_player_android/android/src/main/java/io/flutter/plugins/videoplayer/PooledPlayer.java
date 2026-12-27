@@ -217,6 +217,8 @@ final class PooledPlayer
     vpm.setFile(fileName == null ? "" : fileName);
     if (Vpm.isEnabled()) Vpm.log("prepare id=" + fileName + " pool=" + id + " gen=" + generation);
     player.setPlayWhenReady(false);
+    // The last video, left before it moved: this one's first frame, paused, is no move.
+    playRequestedNs = 0;
     setFocused(false);
     if (roleAwareLoadControl != null) {
       roleAwareLoadControl.setLoadsUntilReady(true);

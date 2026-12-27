@@ -238,6 +238,24 @@ public class FeedPlayerPoolTest {
     verify(messenger, never()).send(any(), any(), any());
   }
 
+  // The neighbours' loads, held until the video landed on moves, were let go too soon.
+  @Test
+  public void aVideoLeftBeforeItMoved_theNextOnesFirstFrameIsNoMove() {
+    BinaryMessenger messenger = mock(BinaryMessenger.class);
+    pool.dispose();
+    players.clear();
+    pool = newPool(messenger);
+    call("create", create());
+    call("prepare", load(0));
+    call("play", 0);
+    call("prepare", load(0));
+    clearInvocations(messenger);
+
+    moves(0);
+
+    assertEquals(List.of("firstFrame " + (generation - 1)), events(messenger));
+  }
+
   @Test
   public void aVideoLoadsWithTheVolumeSentWithIt() {
     Map<String, Object> muted = load(1);
