@@ -138,7 +138,8 @@ final class FeedRenderersFactory extends DefaultRenderersFactory {
             enableDecoderFallback,
             eventHandler,
             eventListener,
-            audioSink));
+            audioSink,
+            audioTracks::isOutputAwake));
   }
 
   @Override

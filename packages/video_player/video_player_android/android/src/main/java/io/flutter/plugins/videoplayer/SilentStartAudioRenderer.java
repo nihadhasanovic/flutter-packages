@@ -29,6 +29,7 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter;
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.source.SampleStream;
 import java.nio.ByteBuffer;
+import java.util.function.BooleanSupplier;
 
 /**
  * Media3's audio renderer, except that a video that starts muted keeps time by the system clock,
@@ -43,12 +44,32 @@ import java.nio.ByteBuffer;
  * its sound from then on. Media3 would hold the picture until the sound was decoded and written: 40
  * to 220 ms each time a muted Home video was opened (Xiaomi 13 Lite, median 131 ms).
  *
+ * <p>A video with sound moves as it starts. Media3 lets it stand until the audio output says for
+ * the first time how much of the sound was heard, 35 to 70 ms later (Xiaomi 13 Lite, where the
+ * sound itself is some 40 ms late). On an output that is awake the picture runs by the system clock
+ * until then, and goes 5% slower than its sound after that until they meet. All of the sound is
+ * heard, and late by less than people notice.
+ *
  * <p>Sound nobody hears is not decoded at all: watching muted, the AAC decoder and its callbacks
  * took 40% of the app's CPU (379 to 225 ms/s on the Xiaomi).
  */
 @OptIn(markerClass = UnstableApi.class)
 final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
   private static final long MAX_JOIN_LEAD_US = 500_000;
+
+  /**
+   * The furthest the picture runs ahead of its sound. People notice sound that is late by more than
+   * 125 ms (ITU-R BT.1359).
+   */
+  private static final long MAX_PICTURE_LEAD_US = 125_000;
+
+  /**
+   * How late the last sound started on an output that was awake, in any player, or {@link
+   * C#TIME_UNSET}. Where it is later than
+   * {@link #MAX_PICTURE_LEAD_US}, as with some Bluetooth headphones, the picture would have to stop
+   * and wait for it, so it waits before it moves.
+   */
+  @VisibleForTesting static volatile long soundDelayUs = C.TIME_UNSET;
 
   /**
    * How far ahead of the picture the sound of a video unmuted while it plays starts: the time a
@@ -58,6 +79,7 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
   @VisibleForTesting static volatile long joinLeadUs = 60_000;
 
   private final AudioSink audioSink;
+  private final BooleanSupplier isOutputAwake;
   private final StandaloneMediaClock systemClock = new StandaloneMediaClock(Clock.DEFAULT);
   private final FormatHolder skipFormatHolder = new FormatHolder();
   private final DecoderInputBuffer skipBuffer = DecoderInputBuffer.newNoDataInstance();
@@ -76,6 +98,18 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
   /** Where the sound took over the time from the system clock: the time never goes back. */
   private long soundTookOverAtUs = C.TIME_UNSET;
 
+  /** How far the picture is ahead of the sound that times it. */
+  private long pictureLeadUs;
+
+  /** Started with sound, and the output has not said yet how much of it was heard. */
+  private boolean isAwaitingSound;
+
+  private boolean startedAwake;
+  private boolean runsAhead;
+  private long startedAtUs;
+  private long leadAtStartUs;
+  private long lastHeardUs;
+
   SilentStartAudioRenderer(
       @NonNull Context context,
       @NonNull MediaCodecAdapter.Factory codecAdapterFactory,
@@ -83,7 +117,8 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
       boolean enableDecoderFallback,
       @Nullable Handler eventHandler,
       @Nullable AudioRendererEventListener eventListener,
-      @NonNull AudioSink audioSink) {
+      @NonNull AudioSink audioSink,
+      @NonNull BooleanSupplier isOutputAwake) {
     super(
         context,
         codecAdapterFactory,
@@ -93,6 +128,7 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
         eventListener,
         audioSink);
     this.audioSink = audioSink;
+    this.isOutputAwake = isOutputAwake;
   }
 
   @Override
@@ -100,10 +136,20 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
       throws ExoPlaybackException {
     if (messageType == Renderer.MSG_SET_VOLUME) {
       boolean droppedSound = dropsSound();
+      boolean wasSilent = isSilent;
       isSilent = message instanceof Float && (Float) message == 0f;
       if (droppedSound && !dropsSound() && keepsSystemTime && getState() == STATE_STARTED) {
         isJoiningSound = true;
         joinedSoundStartUs = C.TIME_UNSET;
+      } else if (wasSilent
+          && !isSilent
+          && !isJoiningSound
+          && keepsSystemTime
+          && getState() == STATE_STARTED) {
+        // Written before it was muted, the sound plays on: it times the picture again.
+        lastHeardUs = super.getPositionUs();
+        pictureLeadUs = max(0, systemClock.getPositionUs() - lastHeardUs);
+        keepsSystemTime = false;
       }
     }
     super.handleMessage(messageType, message);
@@ -116,19 +162,33 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
     super.onPositionReset(positionUs, joining, sampleStreamIsResetToKeyFrame);
     systemClock.resetPosition(positionUs);
     soundTookOverAtUs = C.TIME_UNSET;
+    pictureLeadUs = 0;
   }
 
   @Override
   protected void onStarted() {
-    // From where the sound stopped, unless the system clock kept the time before.
-    if (isSilent && !keepsSystemTime) systemClock.resetPosition(super.getPositionUs());
+    // From where the picture stopped, unless the system clock kept the time before.
+    if (isSilent && !keepsSystemTime) systemClock.resetPosition(getPositionUs());
     keepsSystemTime = isSilent;
     if (keepsSystemTime) {
       systemClock.start();
       // The video renderer renders before this one in each pass.
       isOutputStartPending = true;
+      pictureLeadUs = 0;
     } else {
+      long heardUs = super.getPositionUs();
+      pictureLeadUs = max(0, pictureLeadUs - max(0, heardUs - lastHeardUs));
+      lastHeardUs = heardUs;
       super.onStarted();
+      isAwaitingSound = true;
+      startedAwake = isOutputAwake.getAsBoolean();
+      runsAhead =
+          startedAwake
+              && soundDelayUs != C.TIME_UNSET
+              && soundDelayUs <= MAX_PICTURE_LEAD_US
+              && getPlaybackParameters().speed == 1f;
+      startedAtUs = nowUs();
+      leadAtStartUs = pictureLeadUs;
     }
   }
 
@@ -170,11 +230,17 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
     isJoiningSound = false;
     systemClock.stop();
     super.onStopped();
+    if (!keepsSystemTime) updatePictureLead(super.getPositionUs());
+    isAwaitingSound = false;
   }
 
   @Override
   public long getPositionUs() {
-    if (!keepsSystemTime) return max(soundTookOverAtUs, super.getPositionUs());
+    if (!keepsSystemTime) {
+      long heardUs = super.getPositionUs();
+      updatePictureLead(heardUs);
+      return max(soundTookOverAtUs, heardUs + pictureLeadUs);
+    }
     long positionUs = systemClock.getPositionUs();
     if (!isJoiningSound || joinedSoundStartUs == C.TIME_UNSET) return positionUs;
     long heardUs = super.getPositionUs();
@@ -186,6 +252,30 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
     keepsSystemTime = false;
     soundTookOverAtUs = positionUs;
     return max(positionUs, heardUs);
+  }
+
+  private void updatePictureLead(long heardUs) {
+    long heardSinceUs = max(0, heardUs - lastHeardUs);
+    lastHeardUs = heardUs;
+    if (!isAwaitingSound) {
+      pictureLeadUs = max(0, pictureLeadUs - heardSinceUs / 20);
+      return;
+    }
+    long sinceStartUs = nowUs() - startedAtUs;
+    if (heardSinceUs == 0) {
+      if (runsAhead) {
+        pictureLeadUs = max(pictureLeadUs, min(MAX_PICTURE_LEAD_US, leadAtStartUs + sinceStartUs));
+      }
+      return;
+    }
+    isAwaitingSound = false;
+    if (startedAwake) soundDelayUs = sinceStartUs - heardSinceUs;
+    // The picture goes on from where it is, or from where the sound is if that is further on.
+    pictureLeadUs = max(0, pictureLeadUs - heardSinceUs);
+  }
+
+  private static long nowUs() {
+    return Clock.DEFAULT.elapsedRealtime() * 1000;
   }
 
   /**

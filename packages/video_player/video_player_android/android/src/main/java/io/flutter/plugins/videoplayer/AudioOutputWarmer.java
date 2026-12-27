@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import androidx.annotation.GuardedBy;
 import androidx.annotation.MainThread;
@@ -56,6 +57,9 @@ final class AudioOutputWarmer extends FeedAudioTracks {
   /** How long the output is kept awake after the last load with sound, or the last sound. */
   static final long KEEP_AWAKE_MS = 10_000;
 
+  /** An output that was idle is awake by then: the app's first sound took 420 ms at the most. */
+  static final long WAKE_UP_MS = 500;
+
   /** Silence played in a loop: 1024 stereo 16-bit frames. */
   private static final int SILENCE_BYTES = 4096;
 
@@ -73,6 +77,9 @@ final class AudioOutputWarmer extends FeedAudioTracks {
 
   /** Warmer thread. */
   @Nullable private volatile AudioTrack track;
+
+  /** Warmer thread, set before {@link #track}. */
+  private volatile long silentSinceMs;
 
   /** A track like the last one a player asked for, for the next one. */
   @GuardedBy("this")
@@ -157,6 +164,11 @@ final class AudioOutputWarmer extends FeedAudioTracks {
     return track != null;
   }
 
+  @Override
+  boolean isOutputAwake() {
+    return track != null && SystemClock.elapsedRealtime() - silentSinceMs >= WAKE_UP_MS;
+  }
+
   @VisibleForTesting
   @Nullable
   synchronized AudioTrack nextTrack() {
@@ -231,6 +243,7 @@ final class AudioOutputWarmer extends FeedAudioTracks {
       silence.write(new byte[SILENCE_BYTES], 0, SILENCE_BYTES);
       silence.setLoopPoints(0, SILENCE_BYTES / 4, -1);
       silence.play();
+      silentSinceMs = SystemClock.elapsedRealtime();
       track = silence;
       if (Vpm.isEnabled()) Vpm.log("output awake");
     } catch (RuntimeException e) {

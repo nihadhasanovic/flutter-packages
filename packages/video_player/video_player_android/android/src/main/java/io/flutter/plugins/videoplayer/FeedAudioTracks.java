@@ -48,6 +48,11 @@ class FeedAudioTracks implements DefaultAudioSink.AudioTrackProvider {
         }
       };
 
+  /** Whether the output plays already, so that a track is heard as it starts. Any thread. */
+  boolean isOutputAwake() {
+    return false;
+  }
+
   /** Any thread. */
   @NonNull
   @Override

@@ -24,6 +24,7 @@ import android.os.SystemClock;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.MimeTypes;
+import androidx.media3.common.PlaybackParameters;
 import androidx.media3.common.Timeline;
 import androidx.media3.common.util.Clock;
 import androidx.media3.common.util.UnstableApi;
@@ -57,10 +58,13 @@ public class SilentStartAudioRendererTest {
           .build();
 
   private final AudioSink audioSink = mock(AudioSink.class);
+  private boolean isOutputAwake = true;
 
   @Before
   public void setUp() {
     SilentStartAudioRenderer.joinLeadUs = 60_000;
+    SilentStartAudioRenderer.soundDelayUs = C.TIME_UNSET;
+    when(audioSink.getPlaybackParameters()).thenReturn(PlaybackParameters.DEFAULT);
   }
 
   @Test
@@ -141,6 +145,110 @@ public class SilentStartAudioRendererTest {
     assertFalse(renderer.isReady());
   }
 
+  @Test
+  public void aVideoWithSoundRunsByTheSystemClockUntilItsSoundsTimeIsKnown() throws Exception {
+    SilentStartAudioRenderer.soundDelayUs = 0;
+    SilentStartAudioRenderer renderer = start(/* volume= */ 1f);
+
+    SystemClock.sleep(60);
+    assertEquals(60_000, renderer.getPositionUs());
+
+    // The output's first word: the sound was on time.
+    heard(62_000);
+    assertEquals(62_000, renderer.getPositionUs());
+    SystemClock.sleep(10);
+    assertEquals(62_000, renderer.getPositionUs());
+    assertEquals(-2_000, SilentStartAudioRenderer.soundDelayUs);
+  }
+
+  @Test
+  public void aPictureAheadOfItsSoundWaitsForItWithoutStopping() throws Exception {
+    SilentStartAudioRenderer.soundDelayUs = 0;
+    SilentStartAudioRenderer renderer = start(/* volume= */ 1f);
+    SystemClock.sleep(60);
+    assertEquals(60_000, renderer.getPositionUs());
+
+    heard(20_000);
+    assertEquals(60_000, renderer.getPositionUs());
+    heard(420_000);
+    assertEquals(440_000, renderer.getPositionUs());
+
+    // Stopped and started again: it does not go back, nor further ahead than it may.
+    renderer.stop();
+    assertEquals(440_000, renderer.getPositionUs());
+    renderer.start();
+    SystemClock.sleep(500);
+    assertEquals(545_000, renderer.getPositionUs());
+
+    heard(620_000);
+    assertEquals(620_000, renderer.getPositionUs());
+  }
+
+  @Test
+  public void aVideoStoppedAsItsSoundIsFirstHeardGoesOnFromWhereItStood() throws Exception {
+    SilentStartAudioRenderer.soundDelayUs = 0;
+    SilentStartAudioRenderer renderer = start(/* volume= */ 1f);
+    SystemClock.sleep(60);
+    assertEquals(60_000, renderer.getPositionUs());
+
+    heard(20_000);
+    renderer.stop();
+    assertEquals(60_000, renderer.getPositionUs());
+    // The output played what it still held.
+    heard(30_000);
+    renderer.start();
+    assertEquals(60_000, renderer.getPositionUs());
+  }
+
+  @Test
+  public void aVideoMutedAndUnmutedWithItsSoundWrittenIsTimedByItAgain() throws Exception {
+    SilentStartAudioRenderer.soundDelayUs = 0;
+    SilentStartAudioRenderer renderer = start(/* volume= */ 1f);
+    when(audioSink.hasPendingData()).thenReturn(true);
+    SystemClock.sleep(60);
+    assertEquals(60_000, renderer.getPositionUs());
+    heard(20_000);
+
+    renderer.handleMessage(Renderer.MSG_SET_VOLUME, 0f);
+    renderer.stop();
+    renderer.start();
+    SystemClock.sleep(100);
+    heard(120_000);
+    assertEquals(160_000, renderer.getPositionUs());
+
+    renderer.handleMessage(Renderer.MSG_SET_VOLUME, 1f);
+    assertEquals(160_000, renderer.getPositionUs());
+    heard(520_000);
+    assertEquals(540_000, renderer.getPositionUs());
+  }
+
+  @Test
+  public void aVideoWhoseSoundWouldBeLateWaitsForIt() throws Exception {
+    // Nobody knows yet how late.
+    waitsForItsSound(start(/* volume= */ 1f));
+    assertEquals(190_000, SilentStartAudioRenderer.soundDelayUs);
+    // As late as the last one.
+    waitsForItsSound(start(/* volume= */ 1f));
+    // On an output that has yet to wake up.
+    SilentStartAudioRenderer.soundDelayUs = 0;
+    isOutputAwake = false;
+    waitsForItsSound(start(/* volume= */ 1f));
+    // That says nothing of an output that is awake.
+    assertEquals(0, SilentStartAudioRenderer.soundDelayUs);
+  }
+
+  private void waitsForItsSound(SilentStartAudioRenderer renderer) {
+    SystemClock.sleep(200);
+    assertEquals(0, renderer.getPositionUs());
+    heard(10_000);
+    assertEquals(10_000, renderer.getPositionUs());
+    heard(0);
+  }
+
+  private void heard(long positionUs) {
+    when(audioSink.getCurrentPositionUs(anyBoolean())).thenReturn(positionUs);
+  }
+
   private static boolean write(SilentStartAudioRenderer renderer, long timeUs) throws Exception {
     return renderer.processOutputBuffer(
         /* positionUs= */ 0,
@@ -157,6 +265,10 @@ public class SilentStartAudioRendererTest {
   }
 
   private SilentStartAudioRenderer startMuted() throws Exception {
+    return start(/* volume= */ 0f);
+  }
+
+  private SilentStartAudioRenderer start(float volume) throws Exception {
     Context context = ApplicationProvider.getApplicationContext();
     when(audioSink.supportsFormat(AAC)).thenReturn(true);
     SilentStartAudioRenderer renderer =
@@ -167,7 +279,8 @@ public class SilentStartAudioRendererTest {
             /* enableDecoderFallback= */ false,
             /* eventHandler= */ null,
             /* eventListener= */ null,
-            audioSink);
+            audioSink,
+            () -> isOutputAwake);
     FakeSampleStream sound =
         new FakeSampleStream(
             new DefaultAllocator(/* trimOnReset= */ true, /* individualAllocationSize= */ 1024),
@@ -182,7 +295,7 @@ public class SilentStartAudioRendererTest {
     sound.writeData(/* startPositionUs= */ 0);
 
     renderer.init(/* index= */ 0, PlayerId.UNSET, Clock.DEFAULT);
-    renderer.handleMessage(Renderer.MSG_SET_VOLUME, 0f);
+    renderer.handleMessage(Renderer.MSG_SET_VOLUME, volume);
     renderer.enable(
         RendererConfiguration.DEFAULT,
         new Format[] {AAC},

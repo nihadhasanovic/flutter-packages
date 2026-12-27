@@ -77,6 +77,19 @@ public class AudioOutputWarmerTest {
     assertFalse(warmer.isPlayingSilence());
   }
 
+  @Test
+  public void theOutputIsAwakeOnceTheSilencePlayedAWhile() {
+    warmer.keepAwake();
+    advance(0);
+    assertFalse(warmer.isOutputAwake());
+    advance(AudioOutputWarmer.WAKE_UP_MS);
+    assertTrue(warmer.isOutputAwake());
+
+    warmer.stop();
+    advance(0);
+    assertFalse(warmer.isOutputAwake());
+  }
+
   // Ended while a video plays, the sound effects of their session were made again at its next start.
   @Test
   public void theSilenceGoesOnWhileAVideosSoundPlays() {
