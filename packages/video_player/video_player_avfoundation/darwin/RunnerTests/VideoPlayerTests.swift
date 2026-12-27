@@ -953,7 +953,9 @@ private let hlsAudioTestURI =
   }
 
   /// The requests that begin with `start` and in the time after it.
-  private func requests(after start: (SJMediaCacheServer) throws -> Void) async throws -> [String] {
+  private func requests(
+    after start: (SJMediaCacheServer) async throws -> Void
+  ) async throws -> [String] {
     let server = SJMediaCacheServer.shared()
     let handler = server.requestHandler
     defer { server.requestHandler = handler }
@@ -963,7 +965,7 @@ private let hlsAudioTestURI =
       requests.add((request.url?.path ?? "") + range)
       handler?(request)
     }
-    try start(server)
+    try await start(server)
     try await Task.sleep(nanoseconds: 200_000_000)
     return requests.lines
   }
@@ -1012,17 +1014,21 @@ private let hlsAudioTestURI =
     withExtendedLifetime(cacheManager) {}
   }
 
-  /// The paths of the downloads that end while `work` runs, sorted.
-  private func downloadsEnded(during work: () async throws -> Void) async throws -> [String] {
+  /// The paths of the five downloads of `clip` that `work` begins, sorted, once all have ended.
+  private func downloadsEnded(
+    of clip: String, during work: () async throws -> Void
+  ) async throws -> [String] {
     let server = SJMediaCacheServer.shared()
     let handler = server.metricsHandler
     defer { server.metricsHandler = handler }
     let ended = LineLog()
     server.metricsHandler = { session, task, metrics in
-      ended.add(task.originalRequest?.url?.path ?? "")
+      let path = task.originalRequest?.url?.path ?? ""
+      if path.hasPrefix("\(clip)/") { ended.add(path) }
       handler?(session, task, metrics)
     }
     try await work()
+    try await waitUntil { ended.lines.count >= 5 }
     return ended.lines.sorted()
   }
 
@@ -1052,14 +1058,13 @@ private let hlsAudioTestURI =
     ])
     let url = "http://127.0.0.1:\(origin.port)\(clip)/clip-e.m3u8"
 
-    let ended = try await downloadsEnded {
+    let ended = try await downloadsEnded(of: clip) {
       let error: Error? = await withCheckedContinuation { continuation in
         cacheManager.preloadURL(url, segmentCount: 1, httpHeaders: [:]) {
           continuation.resume(returning: $0)
         }
       }
       #expect(error == nil)
-      try await Task.sleep(nanoseconds: 100_000_000)
     }
 
     #expect(
@@ -1082,12 +1087,10 @@ private let hlsAudioTestURI =
     let url = "http://127.0.0.1:\(origin.port)\(clip)/clip-f.m3u8"
     let storedBytes = SJMediaCacheServer.shared().countOfBytesAllCaches
 
-    let ended = try await downloadsEnded {
+    let ended = try await downloadsEnded(of: clip) {
       cacheManager.preloadURL(url, segmentCount: 1, httpHeaders: [:]) { _ in }
-      try await Task.sleep(nanoseconds: 300_000_000)
+      try await waitUntil { origin.requestedPaths.lines.count >= 5 }
       cacheManager.cancelPreload(forURL: url)
-      // Longer than the downloads wait for the cache server.
-      try await Task.sleep(nanoseconds: 2_200_000_000)
     }
 
     #expect(
@@ -1121,6 +1124,9 @@ private let hlsAudioTestURI =
 
     let asked = try await requests { _ in
       cacheManager.preloadURL(url, segmentCount: 0, httpHeaders: [:]) { #expect($0 == nil) }
+      try await waitUntil {
+        origin.requestedPaths.lines.filter { $0 == segment }.count >= Array(blocks).count
+      }
     }
     #expect(
       asked == [
@@ -1130,16 +1136,14 @@ private let hlsAudioTestURI =
       ] + blocks.dropFirst().map { "\(segment) bytes=\($0)-\($0)" })
     #expect(SJMediaCacheServer.shared().countOfBytesAllCaches == storedBytes)
 
-    let stored = LineLog()
     let loaded = try await requests { _ in
-      cacheManager.preloadURL(url, segmentCount: 1, httpHeaders: [:]) {
-        stored.add($0.map { "\($0)" } ?? "")
+      let error: Error? = await withCheckedContinuation { continuation in
+        cacheManager.preloadURL(url, segmentCount: 1, httpHeaders: [:]) {
+          continuation.resume(returning: $0)
+        }
       }
+      #expect(error == nil)
     }
-    for _ in 0..<100 where stored.lines.isEmpty {
-      try await Task.sleep(nanoseconds: 50_000_000)
-    }
-    #expect(stored.lines == [""])
     #expect(
       loaded.filter { $0.hasPrefix("\(segment) ") }
         == blocks.map { "\(segment) bytes=\($0)-\(min($0 + 1_048_576, size) - 1)" })
