@@ -1098,6 +1098,63 @@ private let hlsAudioTestURI =
     #expect(SJMediaCacheServer.shared().countOfBytesAllCaches == storedBytes)
   }
 
+  @Test(arguments: [7_000, 1_048_576, 2_450_000])
+  func theSegmentOfATileIsLoadedInTheBlocksTheEdgeWasAskedFor(size: Int) async throws {
+    let cacheManager = try listeningCacheManager()
+    let name = "clip-\(size)"
+    let clip = "/clips/\(name)"
+    let segment = "\(clip)/720p/\(name)_720_00001.ts"
+    let contents = String(String(repeating: "segment", count: size / 7 + 1).prefix(size))
+    let origin = try StubServer(answers: [
+      "\(clip)/\(name).m3u8": (
+        0.1, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\n720p/\(name)_720.m3u8\n"
+      ),
+      "\(clip)/720p/\(name)_720.m3u8": (
+        0,
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\n\(name)_720_00001.ts\n#EXT-X-ENDLIST\n"
+      ),
+      segment: (0.05, contents),
+    ])
+    let url = "http://127.0.0.1:\(origin.port)\(clip)/\(name).m3u8"
+    let blocks = stride(from: 0, to: size, by: 1_048_576)
+    let storedBytes = SJMediaCacheServer.shared().countOfBytesAllCaches
+
+    let asked = try await requests { _ in
+      cacheManager.preloadURL(url, segmentCount: 0, httpHeaders: [:]) { #expect($0 == nil) }
+    }
+    #expect(
+      asked == [
+        "\(clip)/\(name).m3u8",
+        "\(clip)/720p/\(name)_720.m3u8", "\(segment) bytes=0-0",
+        "\(clip)/\(name)_720.m3u8", "\(clip)/\(name)_720_00001.ts bytes=0-0",
+      ] + blocks.dropFirst().map { "\(segment) bytes=\($0)-\($0)" })
+    #expect(SJMediaCacheServer.shared().countOfBytesAllCaches == storedBytes)
+
+    let stored = LineLog()
+    let loaded = try await requests { _ in
+      cacheManager.preloadURL(url, segmentCount: 1, httpHeaders: [:]) {
+        stored.add($0.map { "\($0)" } ?? "")
+      }
+    }
+    for _ in 0..<100 where stored.lines.isEmpty {
+      try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    #expect(stored.lines == [""])
+    #expect(
+      loaded.filter { $0.hasPrefix("\(segment) ") }
+        == blocks.map { "\(segment) bytes=\($0)-\(min($0 + 1_048_576, size) - 1)" })
+    // What is stored is the whole segment.
+    var file = cacheManager.resolvedURL(for: try #require(URL(string: url)))
+    for _ in 0..<2 {
+      let playlist = String(decoding: try await URLSession.shared.data(from: file).0, as: UTF8.self)
+      let next = try #require(playlist.split(separator: "\n").last { !$0.hasPrefix("#") })
+      file = try #require(URL(string: String(next), relativeTo: file)).absoluteURL
+    }
+    #expect(try await URLSession.shared.data(from: file).0 == Data(contents.utf8))
+    // One byte of each block for the tile, then each block.
+    #expect(origin.requestedPaths.lines.filter { $0 == segment }.count == 2 * Array(blocks).count)
+  }
+
   /// The CDN keeps a copy of a file for each kind of encoding asked for.
   @Test func aPreloadAsksForTheCopiesAVPlayerAsksFor() throws {
     let cacheManager = VideoPlayerCacheManager()

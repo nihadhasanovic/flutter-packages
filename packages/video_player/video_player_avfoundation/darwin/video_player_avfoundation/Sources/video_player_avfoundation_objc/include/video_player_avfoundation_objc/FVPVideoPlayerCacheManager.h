@@ -55,7 +55,8 @@ NS_SWIFT_NAME(VideoPlayerCacheManager)
 @property(class, nonatomic, readonly) dispatch_queue_t cacheServerStartQueue;
 
 /// Warms the shared disk cache for `uri` without creating an AVPlayerItem or allocating a
-/// decoder. `completion` is invoked with a non-nil error only on failure.
+/// decoder. `completion` is invoked with a non-nil error only on failure. With a `segmentCount`
+/// of 0 only the CDN's edge is asked for the video's first files, and nothing is stored.
 - (void)preloadURL:(NSString *)uri
        segmentCount:(NSInteger)segmentCount
         httpHeaders:(NSDictionary<NSString *, NSString *> *)httpHeaders
