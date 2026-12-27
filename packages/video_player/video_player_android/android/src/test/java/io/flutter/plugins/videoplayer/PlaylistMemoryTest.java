@@ -74,6 +74,7 @@ public final class PlaylistMemoryTest {
       opened.add(dataSpec);
       body = bodies.get(dataSpec.uri);
       if (body == null) throw new IOException("no body for " + dataSpec.uri);
+      if (dataSpec.position > body.length) throw new IOException("nothing there");
       position = (int) dataSpec.position;
       return body.length - position;
     }
@@ -122,26 +123,30 @@ public final class PlaylistMemoryTest {
     assertArrayEquals(network.bodies.get(MASTER), PlaylistMemory.get(MASTER));
     assertArrayEquals(network.bodies.get(V720), PlaylistMemory.get(V720));
     assertArrayEquals(network.bodies.get(V360), PlaylistMemory.get(V360));
-    assertEquals(4, network.opened.size());
+    assertEquals(5, network.opened.size());
     for (DataSpec spec : network.opened) {
       assertTrue(spec.isFlagSet(DataSpec.FLAG_MIGHT_NOT_USE_FULL_NETWORK_SPEED));
     }
   }
 
   @Test
-  public void prefetchAsksForOneByteOfTheFirstSegmentOfTheVariantPlayed() throws IOException {
+  public void prefetchAsksForAByteOfTheFirstSegmentsTwoMebibytesOfTheVariantPlayed()
+      throws IOException {
     FakeNetwork fast = networkWithTwoVariants();
     PlaylistMemory.prefetch(() -> fast, MASTER, FAST);
-    assertEquals(Arrays.asList(MASTER, V720, S720, V360), fast.openedUris());
+    assertEquals(Arrays.asList(MASTER, V720, S720, S720, V360), fast.openedUris());
     assertEquals(0, fast.opened.get(2).position);
     assertEquals(1, fast.opened.get(2).length);
+    // No body there: the other playlists are fetched all the same.
+    assertEquals(1 << 20, fast.opened.get(3).position);
+    assertEquals(1, fast.opened.get(3).length);
     assertTrue(PlaylistMemory.isInCdn(S720));
     assertFalse(PlaylistMemory.isInCdn(S360));
 
     PlaylistMemory.clear();
     FakeNetwork slow = networkWithTwoVariants();
     PlaylistMemory.prefetch(() -> slow, MASTER, SLOW);
-    assertEquals(Arrays.asList(MASTER, V360, S360, V720), slow.openedUris());
+    assertEquals(Arrays.asList(MASTER, V360, S360, S360, V720), slow.openedUris());
   }
 
   private static FakeNetwork networkWithTwoVariants() {

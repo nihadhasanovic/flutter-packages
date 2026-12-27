@@ -165,11 +165,13 @@ final class PlaylistMemory {
   }
 
   /**
-   * Asks for the first byte of {@code playlist}'s first segment: a CDN that has not got the file
-   * loads its first mebibyte for that, and the player that comes for it later waits less ({@link
-   * FirstMebibyteDataSource}). Deep in profiles' grids the CDN had one clip in three; the first 160 KB
-   * of the others took 372 ms (p50), and 39 ms for six in seven of them with a byte asked for 3 s
-   * before (200 clips, Galaxy S26).
+   * Asks for the first byte of {@code playlist}'s first segment, and for the first one of its
+   * second mebibyte: a CDN that has not got the file loads the mebibyte around a byte for that, and
+   * the player that comes for it later waits less ({@link FirstMebibyteDataSource}). Deep in
+   * profiles' grids the CDN had one clip in three; the first 160 KB of the others took 372 ms
+   * (p50), and 39 ms for six in seven of them with a byte asked for 3 s before (200 clips, Galaxy
+   * S26). The second mebibyte of 34 clips it had not got took 420 ms, and 43 ms for the player that
+   * came later (Xiaomi 13 Lite).
    */
   private static void loadIntoCdn(DataSource source, HlsMediaPlaylist playlist)
       throws IOException {
@@ -178,15 +180,22 @@ final class PlaylistMemory {
     }
     HlsMediaPlaylist.Segment first = playlist.segments.get(0);
     Uri uri = UriUtil.resolveToUri(playlist.baseUri, first.url);
-    fetch(
-        source,
-        new DataSpec.Builder()
-            .setUri(uri)
-            .setPosition(first.byteRangeOffset)
-            .setLength(1)
-            .setFlags(DataSpec.FLAG_MIGHT_NOT_USE_FULL_NETWORK_SPEED)
-            .build());
+    fetch(source, oneByte(uri, first.byteRangeOffset));
     setInCdn(uri);
+    try {
+      fetch(source, oneByte(uri, first.byteRangeOffset + FirstMebibyteDataSource.MEBIBYTE));
+    } catch (IOException e) {
+      // A smaller file, most often.
+    }
+  }
+
+  private static DataSpec oneByte(Uri uri, long position) {
+    return new DataSpec.Builder()
+        .setUri(uri)
+        .setPosition(position)
+        .setLength(1)
+        .setFlags(DataSpec.FLAG_MIGHT_NOT_USE_FULL_NETWORK_SPEED)
+        .build();
   }
 
   /** Fetches the playlist at {@code uri} and keeps it, unless the answer is no playlist. */

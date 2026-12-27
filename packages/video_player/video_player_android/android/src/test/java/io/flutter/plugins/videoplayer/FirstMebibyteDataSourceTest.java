@@ -106,11 +106,19 @@ public final class FirstMebibyteDataSourceTest {
   }
 
   @Test
-  public void aBigFileInTheCdnIsAskedForInTwoRequests() throws IOException {
+  public void aBigFileInTheCdnIsAskedForInParts() throws IOException {
     PlaylistMemory.setInCdn(SEGMENT);
     FakeServer server = new FakeServer(MEBIBYTE + 500_000);
     readAll(server, new DataSpec(SEGMENT));
-    assertEquals(Arrays.asList("0-1048576", "1048576-"), server.asked);
+    assertEquals(Arrays.asList("0-1048576", "1048576-1548576"), server.asked);
+
+    FakeServer twoMebibytes = new FakeServer(2 * MEBIBYTE);
+    readAll(twoMebibytes, new DataSpec(SEGMENT));
+    assertEquals(Arrays.asList("0-1048576", "1048576-2097152"), twoMebibytes.asked);
+
+    FakeServer more = new FakeServer(2 * MEBIBYTE + 500_000);
+    readAll(more, new DataSpec(SEGMENT));
+    assertEquals(Arrays.asList("0-1048576", "1048576-2097152", "2097152-"), more.asked);
   }
 
   @Test
@@ -119,7 +127,8 @@ public final class FirstMebibyteDataSourceTest {
     FakeServer server = new FakeServer(MEBIBYTE + 500_000);
     readAll(server, new DataSpec(SEGMENT, 300_000, C.LENGTH_UNSET));
     readAll(server, new DataSpec(SEGMENT, MEBIBYTE, C.LENGTH_UNSET));
-    assertEquals(Arrays.asList("300000-1048576", "1048576-", "1048576-"), server.asked);
+    assertEquals(
+        Arrays.asList("300000-1048576", "1048576-1548576", "1048576-"), server.asked);
   }
 
   @Test

@@ -14,16 +14,19 @@ import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.HttpUtil;
 import androidx.media3.datasource.TransferListener;
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 
 /**
- * Asks for a file whose first byte was asked for ahead ({@link PlaylistMemory#isInCdn}) in two
- * requests: its first mebibyte, then the rest.
+ * Asks for a file that the CDN was asked for ahead ({@link PlaylistMemory#isInCdn}) in parts: its
+ * first mebibyte, its second one, then the rest.
  *
- * <p>That byte brings the CDN the file's first mebibyte, not all of it. Asked for whole, a bigger
- * file was a miss all the same, its first byte after 340-419 ms; a range inside the first mebibyte
- * came after 23-30 ms (15 files). A video starts with less than that.
+ * <p>A byte asked for ahead brings the CDN the mebibyte it lies in, not all of the file. Asked for
+ * whole, a bigger file was a miss all the same, its first byte after 340-419 ms; a range inside the
+ * first mebibyte came after 23-30 ms (15 files), one inside the second after 21 ms (22 files). A
+ * video starts with less than two: some need more than one, as their sound lies late in the file.
  */
 @UnstableApi
 final class FirstMebibyteDataSource implements DataSource {
@@ -31,8 +34,8 @@ final class FirstMebibyteDataSource implements DataSource {
 
   private final DataSource upstream;
 
-  /** What is left to ask for once the first mebibyte is read, or null. */
-  @Nullable private DataSpec rest;
+  /** What is left to ask for once the first mebibyte is read. */
+  private final Queue<DataSpec> rest = new ArrayDeque<>();
 
   FirstMebibyteDataSource(@NonNull DataSource upstream) {
     this.upstream = upstream;
@@ -45,7 +48,7 @@ final class FirstMebibyteDataSource implements DataSource {
 
   @Override
   public long open(@NonNull DataSpec dataSpec) throws IOException {
-    rest = null;
+    rest.clear();
     if (dataSpec.length != C.LENGTH_UNSET
         || dataSpec.position >= MEBIBYTE
         || !PlaylistMemory.isInCdn(dataSpec.uri)) {
@@ -54,8 +57,14 @@ final class FirstMebibyteDataSource implements DataSource {
     long firstLength = MEBIBYTE - dataSpec.position;
     upstream.open(dataSpec.subrange(0, firstLength));
     long fileSize = HttpUtil.getDocumentSize(contentRange());
-    if (fileSize == C.LENGTH_UNSET || fileSize > MEBIBYTE) {
-      rest = dataSpec.subrange(firstLength);
+    if (fileSize == C.LENGTH_UNSET) {
+      rest.add(dataSpec.subrange(firstLength));
+    } else if (fileSize > MEBIBYTE) {
+      long secondLength = Math.min(fileSize - MEBIBYTE, MEBIBYTE);
+      rest.add(dataSpec.subrange(firstLength, secondLength));
+      if (fileSize > 2 * MEBIBYTE) {
+        rest.add(dataSpec.subrange(firstLength + secondLength));
+      }
     }
     return fileSize == C.LENGTH_UNSET ? C.LENGTH_UNSET : fileSize - dataSpec.position;
   }
@@ -69,11 +78,10 @@ final class FirstMebibyteDataSource implements DataSource {
   @Override
   public int read(@NonNull byte[] buffer, int offset, int length) throws IOException {
     int read = upstream.read(buffer, offset, length);
-    DataSpec next = rest;
-    if (read != C.RESULT_END_OF_INPUT || next == null) {
+    if (read != C.RESULT_END_OF_INPUT || rest.isEmpty()) {
       return read;
     }
-    rest = null;
+    DataSpec next = rest.remove();
     upstream.close();
     upstream.open(next);
     return upstream.read(buffer, offset, length);
@@ -93,7 +101,7 @@ final class FirstMebibyteDataSource implements DataSource {
 
   @Override
   public void close() throws IOException {
-    rest = null;
+    rest.clear();
     upstream.close();
   }
 }
