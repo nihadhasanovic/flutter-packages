@@ -371,6 +371,23 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
         this::onPlayerEvent);
   }
 
+  /**
+   * The user looks at videos to open: the player the next one gets makes its decoders. Dart takes
+   * the first player that is free. Not while a video loads or plays: a player making its decoders
+   * delays another's start.
+   */
+  void warmUpNextPlayer() {
+    for (PooledPlayer player : players) {
+      if (player.isBusy()) return;
+    }
+    for (PooledPlayer player : players) {
+      if (player.isFree()) {
+        player.warmUp();
+        return;
+      }
+    }
+  }
+
   @VisibleForTesting
   boolean isSoundPlaying() {
     for (PooledPlayer player : players) {

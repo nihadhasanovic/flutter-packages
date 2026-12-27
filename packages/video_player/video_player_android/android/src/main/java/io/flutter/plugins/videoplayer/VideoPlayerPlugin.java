@@ -456,6 +456,7 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
         SharedBandwidthMeter.get(flutterState.applicationContext));
 
     if (segmentCount == 0) {
+      if (feedPlayerPool != null) feedPlayerPool.warmUpNextPlayer();
       // Playlists only, into memory (PlaylistMemory), on their own thread: a run of them never
       // queues ahead of the segment prefetches of the videos next in line.
       DataSource.Factory network = CountingDataSource.wrap(httpDataSourceFactory);

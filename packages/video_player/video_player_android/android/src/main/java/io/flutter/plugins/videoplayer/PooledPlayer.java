@@ -4,6 +4,7 @@
 
 package io.flutter.plugins.videoplayer;
 
+import android.content.ContentResolver;
 import android.content.Context;
 import android.media.MediaFormat;
 import android.net.Uri;
@@ -12,6 +13,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
@@ -31,6 +33,7 @@ import androidx.media3.exoplayer.analytics.DefaultAnalyticsCollector;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.source.MediaSource;
+import androidx.media3.exoplayer.source.ProgressiveMediaSource;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener;
 import androidx.media3.extractor.DefaultExtractorsFactory;
@@ -114,6 +117,12 @@ final class PooledPlayer
 
   /** Its video left the feed's window ({@link #park}). Main thread. */
   private boolean isParked;
+
+  /** Whether a video was ready on it: it keeps that one's decoders for the next. Main thread. */
+  private boolean hasDecoders;
+
+  /** It loads the clip that makes its decoders ahead ({@link #warmUp}). Main thread. */
+  private boolean isWarmingUp;
 
   /** Stopped in the background with a video the feed counts as loaded. Main thread. */
   private boolean isStoppedInBackground;
@@ -208,6 +217,7 @@ final class PooledPlayer
     this.generation = generation;
     this.mixWithOthers = mixWithOthers;
     isParked = false;
+    isWarmingUp = false;
     isStoppedInBackground = false;
     hasReplacedDecoder = false;
     isReady = false;
@@ -392,6 +402,65 @@ final class PooledPlayer
     heldLoads.endVideo();
   }
 
+  /** Whether it holds no video: it had none yet, or the last one was parked. */
+  boolean isFree() {
+    return player.getMediaItemCount() == 0;
+  }
+
+  /** The user is on its video, it loads one toward its first frame, or it makes its decoders. */
+  boolean isBusy() {
+    return isWarmingUp
+        || player.getPlayWhenReady()
+        || isFocused
+        || (player.getPlaybackState() == Player.STATE_BUFFERING
+            && !NetworkPriority.isLeft(player));
+  }
+
+  /**
+   * Makes the decoders of a player that is free ahead, if it has none: they are made for a tenth of
+   * a second of black and silence, and kept for its next video as a parked player's are. The first
+   * video of a player took 190 ms longer from its data to its first frame than the ones after it
+   * (Xiaomi 13 Lite, medians), and the first one opened after a launch or a return is always one.
+   */
+  void warmUp() {
+    if (hasDecoders || !isFree()) return;
+    if (Vpm.isEnabled()) Vpm.log("warm up pool=" + id);
+    isWarmingUp = true;
+    isParked = true;
+    vpm.setFile("");
+    // The clip's frame is none of the last video's, and no move.
+    renderGeneration = -1;
+    playRequestedNs = 0;
+    // Its load is no neighbour's, which the playing video would yield to.
+    NetworkPriority.setLeft(player, true);
+    if (roleAwareLoadControl != null) {
+      roleAwareLoadControl.setLoadsUntilReady(true);
+      roleAwareLoadControl.setPreloadBufferUs(C.MICROS_PER_SECOND);
+    }
+    player.setMediaSource(warmUpClip(context));
+    player.prepare();
+  }
+
+  @VisibleForTesting
+  @NonNull
+  static MediaSource warmUpClip(@NonNull Context context) {
+    // Not named .ts, though it is one: those are compressed in the APK, and no player can read them.
+    Uri clip =
+        new Uri.Builder()
+            .scheme(ContentResolver.SCHEME_ANDROID_RESOURCE)
+            .authority(context.getPackageName())
+            .appendPath(Integer.toString(R.raw.black_with_silence))
+            .build();
+    return new ProgressiveMediaSource.Factory(new DefaultDataSource.Factory(context))
+        .createMediaSource(MediaItem.fromUri(clip));
+  }
+
+  private void endWarmUp() {
+    if (Vpm.isEnabled()) Vpm.log("warm pool=" + id);
+    isWarmingUp = false;
+    park();
+  }
+
   void seekTo(long positionMs) {
     player.seekTo(positionMs);
   }
@@ -433,6 +502,10 @@ final class PooledPlayer
   /** Frees the decoder and the buffered video, as in the background. The next play prepares again. */
   void stop() {
     stopPreload();
+    // Free again: with the clip in it, it would make no decoders ahead after the return.
+    if (isWarmingUp) player.clearMediaItems();
+    isWarmingUp = false;
+    hasDecoders = false;
     isStoppedInBackground = false;
     setFocused(false);
     player.stop();
@@ -472,6 +545,11 @@ final class PooledPlayer
 
   @Override
   public void onPlaybackStateChanged(int playbackState) {
+    if (playbackState == Player.STATE_READY) hasDecoders = true;
+    if (isWarmingUp) {
+      if (playbackState == Player.STATE_READY) endWarmUp();
+      return;
+    }
     if (playbackState == Player.STATE_READY) {
       NetworkPriority.updateTurn();
       reportReady();
@@ -537,11 +615,19 @@ final class PooledPlayer
 
   @Override
   public void onPlayerError(@NonNull PlaybackException error) {
-    if (error.getCause() instanceof PacedVideoFrames.HungDecoderException) {
+    boolean isDecoderHung = error.getCause() instanceof PacedVideoFrames.HungDecoderException;
+    // The next decoder needs a new surface: the hung one holds the old one.
+    if (isDecoderHung) player.setVideoSurface(surfaceProducer.getForcedNewSurface());
+    if (isWarmingUp) {
+      // Not tried again at every rest of the grid: its next video makes its own.
+      hasDecoders = true;
+      endWarmUp();
+      return;
+    }
+    if (isDecoderHung) {
       if (Vpm.isEnabled()) Vpm.log("decoder hung id=" + fileName + " pool=" + id);
       hasReplacedDecoder = true;
-      // Loads the video again on a new decoder and a new surface: the hung one holds the old one.
-      player.setVideoSurface(surfaceProducer.getForcedNewSurface());
+      // Loads the video again on a new decoder.
       player.prepare();
       return;
     }
@@ -553,6 +639,8 @@ final class PooledPlayer
       Vpm.log(
           "error code=" + error.errorCode + " msg=" + error.getMessage() + " id=" + fileName + " pool=" + id);
     }
+    // The failed player let them go.
+    hasDecoders = false;
     Map<String, Object> event = event("error");
     event.put("message", error.getErrorCodeName() + ": " + error.getMessage());
     events.onEvent(event);

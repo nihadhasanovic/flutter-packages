@@ -176,6 +176,11 @@ final class NetworkPriority {
     }
   }
 
+  @MainThread
+  static boolean isLeft(@NonNull ExoPlayer player) {
+    return left.contains(player);
+  }
+
   /** Whether the network is a fast one ({@link #FAST_NETWORK_BPS}), as last looked at. Any thread. */
   static boolean isFastNetwork() {
     return fastNetwork;

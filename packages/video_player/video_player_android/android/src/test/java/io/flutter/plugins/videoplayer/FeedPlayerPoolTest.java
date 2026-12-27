@@ -31,6 +31,7 @@ import androidx.media3.exoplayer.PlayerMessage;
 import androidx.media3.exoplayer.analytics.PlayerId;
 import androidx.media3.exoplayer.hls.SampleQueueMappingException;
 import androidx.media3.exoplayer.source.MediaSource;
+import androidx.media3.exoplayer.source.ProgressiveMediaSource;
 import androidx.media3.exoplayer.source.SinglePeriodTimeline;
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener;
 import io.flutter.plugin.common.BinaryMessenger;
@@ -288,6 +289,158 @@ public class FeedPlayerPoolTest {
     verify(players.get(0)).clearMediaItems();
     verify(players.get(0), never()).stop();
     verify(messenger, never()).send(any(), any(), any());
+  }
+
+  /** The player makes its decoders ahead, and is empty again. */
+  private void warmsUp(int player) {
+    pool.warmUpNextPlayer();
+    verify(players.get(player)).setMediaSource(any(ProgressiveMediaSource.class));
+    verify(players.get(player)).prepare();
+    when(players.get(player).getMediaItemCount()).thenReturn(1);
+    // Asked once for each video the user can open.
+    pool.warmUpNextPlayer();
+    verify(players.get(player), never()).clearMediaItems();
+  }
+
+  @Test
+  public void theNextPlayerMakesItsDecodersAhead_andReportsNothing() {
+    BinaryMessenger messenger = mock(BinaryMessenger.class);
+    pool.dispose();
+    players.clear();
+    pool = newPool(messenger);
+    call("create", create());
+    Player.Listener first = listener(players.get(0));
+    clearInvocations(messenger);
+
+    warmsUp(0);
+    first.onPlaybackStateChanged(Player.STATE_BUFFERING);
+    moves(0);
+    first.onPlaybackStateChanged(Player.STATE_READY);
+    verify(players.get(0)).clearMediaItems();
+    when(players.get(0).getMediaItemCount()).thenReturn(0);
+    first.onPlaybackStateChanged(Player.STATE_ENDED);
+
+    // It keeps them for its next video, and the other players make theirs with their own.
+    pool.warmUpNextPlayer();
+    verify(players.get(0)).prepare();
+    verify(players.get(0), never()).stop();
+    verify(players.get(0), never()).play();
+    for (int player = 1; player < PLAYERS; player++) verify(players.get(player), never()).prepare();
+    assertEquals(List.of(), events(messenger));
+
+    // Its next video is reported as any other.
+    call("prepare", load(0));
+    first.onPlaybackStateChanged(Player.STATE_READY);
+    assertEquals(List.of("ready " + (generation - 1)), events(messenger));
+  }
+
+  @Test
+  public void aPlayerWhoseDecodersWereFreedInTheBackgroundMakesThemAheadAgain() {
+    call("prepare", load(0));
+    listener(players.get(0)).onPlaybackStateChanged(Player.STATE_READY);
+    call("park", 0);
+    pool.warmUpNextPlayer();
+    verify(players.get(0), times(1)).prepare();
+
+    pool.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND);
+    clearInvocations(players.get(0));
+    warmsUp(0);
+  }
+
+  // A fling begins on a tile, whose video is loaded for a tap and let go as the grid moves.
+  @Test
+  public void aPlayerWhoseVideoWasNeverReadyMakesItsDecodersAhead() {
+    call("prepare", load(0));
+    call("park", 0);
+
+    pool.warmUpNextPlayer();
+    verify(players.get(0), times(2)).prepare();
+  }
+
+  // A video beside the playing one is.
+  @Test
+  public void theAppLeftMeanwhile_theClipIsNotLoadedAgain() {
+    pool.warmUpNextPlayer();
+    when(players.get(0).getPlaybackState()).thenReturn(Player.STATE_BUFFERING);
+    pool.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND);
+    // Free, it can make its decoders ahead after the return.
+    verify(players.get(0)).clearMediaItems();
+    when(players.get(0).getPlaybackState()).thenReturn(Player.STATE_IDLE);
+
+    call("prepare", load(1));
+    call("play", 1);
+    moves(1);
+
+    verify(players.get(0), times(1)).prepare();
+  }
+
+  @Test
+  public void theClipsFrameAndErrorAreNoneOfTheLastVideos() {
+    BinaryMessenger messenger = mock(BinaryMessenger.class);
+    pool.dispose();
+    players.clear();
+    pool = newPool(messenger);
+    call("create", create());
+    // Left before its first frame.
+    call("prepare", load(0));
+    call("park", 0);
+    pool.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND);
+
+    pool.warmUpNextPlayer();
+    moves(0);
+    listener(players.get(0))
+        .onPlayerError(new PlaybackException("", null, PlaybackException.ERROR_CODE_DECODING_FAILED));
+
+    assertEquals(List.of(), events(messenger));
+    // Not tried again at every rest of the grid.
+    pool.warmUpNextPlayer();
+    verify(players.get(0), times(2)).prepare();
+  }
+
+  // The hung decoder holds the old one.
+  @Test
+  public void aDecoderThatHangsOnTheClipLeavesTheNextVideoANewSurface() {
+    pool.warmUpNextPlayer();
+    listener(players.get(0))
+        .onPlayerError(
+            new PlaybackException(
+                "",
+                new PacedVideoFrames.HungDecoderException(),
+                PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK));
+
+    verify(players.get(0)).setVideoSurface(NEW_SURFACE);
+    verify(players.get(0), times(1)).prepare();
+  }
+
+  @Test
+  public void aPlayerWhoseVideoFailedMakesItsDecodersAheadAgain() {
+    call("prepare", load(0));
+    listener(players.get(0))
+        .onPlayerError(new PlaybackException("", null, PlaybackException.ERROR_CODE_DECODING_FAILED));
+    call("park", 0);
+
+    pool.warmUpNextPlayer();
+    verify(players.get(0), times(2)).prepare();
+  }
+
+  @Test
+  public void noPlayerMakesItsDecodersAheadWhileAVideoLoadsOrPlays() {
+    ExoPlayer video = players.get(0);
+    call("prepare", load(0));
+    when(video.getMediaItemCount()).thenReturn(1);
+    when(video.getPlaybackState()).thenReturn(Player.STATE_BUFFERING);
+    pool.warmUpNextPlayer();
+
+    when(video.getPlaybackState()).thenReturn(Player.STATE_READY);
+    when(video.getPlayWhenReady()).thenReturn(true);
+    pool.warmUpNextPlayer();
+    verify(players.get(1), never()).prepare();
+
+    // Left before it was ready, it loads no more.
+    when(video.getPlaybackState()).thenReturn(Player.STATE_BUFFERING);
+    call("pause", 0);
+    when(video.getPlayWhenReady()).thenReturn(false);
+    warmsUp(1);
   }
 
   // The neighbours' loads, held until the video landed on moves, were let go too soon.
