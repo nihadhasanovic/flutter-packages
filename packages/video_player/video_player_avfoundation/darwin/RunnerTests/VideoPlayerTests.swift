@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import AVFoundation
+import Network
 import SJMediaCacheServer
 import Testing
 @preconcurrency @testable import video_player_avfoundation
@@ -1081,6 +1082,72 @@ private let hlsAudioTestURI =
     let app = try createInitializedPlugin()
     let backgroundTask = try createInitializedPlugin()
     #expect(app.cacheManager === backgroundTask.cacheManager)
+  }
+
+  /// The library restarts its server inside the server's lock, for which a new connection waits on
+  /// the queue that reports the new listener ready.
+  @Test func theCacheServerListensAgainAfterARestartThatMetAConnection() async throws {
+    let accepted = LineLog()
+    let server = try listeningServer(accepted: accepted)
+    let port = server.port
+
+    restart(server) {
+      connect(to: port)
+      Thread.sleep(forTimeInterval: 0.3)  // by then it waits for the lock
+    }
+
+    try await waitUntil {
+      connect(to: port)
+      return accepted.lines.count > 1
+    }
+    server.stop()
+  }
+
+  @Test func theCacheServerGivesUpOnAListenerThatDoesNotGetReady() async throws {
+    let accepted = LineLog()
+    let server = try listeningServer(accepted: accepted)
+    // No address of this device: a listener there stays `waiting`.
+    let address = try #require(
+      class_getClassMethod(MCSNetworkUtils.self, #selector(MCSNetworkUtils.getLocalIPAddress)))
+    let away: @convention(block) (AnyObject) -> NSString = { _ in "192.0.2.1" }
+    let original = method_setImplementation(address, imp_implementationWithBlock(away))
+    defer { method_setImplementation(address, original) }
+
+    server.enableAirPlaySupport = true
+    restart(server)
+    try await Task.sleep(nanoseconds: 500_000_000)
+    server.enableAirPlaySupport = false
+
+    try await waitUntil {
+      connect(to: server.port)
+      return !accepted.lines.isEmpty
+    }
+    server.stop()
+  }
+
+  /// A server as the cache's, with the restart that the cache manager gives it.
+  private func listeningServer(accepted: LineLog) throws -> MCTcpSocketServer {
+    _ = try listeningCacheManager()
+    let server = MCTcpSocketServer()
+    server.enableAirPlaySupport = false
+    server.onConnect = { connection in
+      accepted.add("connection")
+      connection.close()
+    }
+    try #require(server.start())
+    return server
+  }
+
+  /// Does what the library does when `server` no longer answers, after `work`, inside its lock.
+  private func restart(_ server: MCTcpSocketServer, after work: @escaping () -> Void = {}) {
+    Thread.detachNewThread {
+      objc_sync_enter(server)
+      work()
+      _ = (server.value(forKey: "mPin") as AnyObject).perform(Selector(("stop")))
+      (server.value(forKey: "mListener") as? any OS_nw_listener).map(nw_listener_cancel)
+      server.perform(Selector(("_restartServer")))
+      objc_sync_exit(server)
+    }
   }
 
   @Test func noFileOfAStoredVideoStaysOpen() async throws {

@@ -445,6 +445,14 @@ final class LineLog: @unchecked Sendable {
   func add(_ line: String) { lock.withLock { kept.append(line) } }
 }
 
+/// Opens a connection to a server of this process, and leaves it.
+func connect(to port: UInt16) {
+  let connection = NWConnection(
+    host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
+  connection.start(queue: .global())
+  DispatchQueue.global().asyncAfter(deadline: .now() + 1) { connection.cancel() }
+}
+
 /// A server on this device, which answers the requests for the paths in `answers`, or for a range of
 /// them, each after its delay in seconds.
 final class StubServer {
