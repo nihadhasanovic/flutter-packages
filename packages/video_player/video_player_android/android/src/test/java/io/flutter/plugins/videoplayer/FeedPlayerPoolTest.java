@@ -230,6 +230,20 @@ public class FeedPlayerPoolTest {
     assertTrue(pool.audioOutput.isPlayingSilence());
   }
 
+  // Asked for by a grid of videos, before there is a player.
+  @Test
+  public void theSoundOutputIsWokenAheadOfAVideo() {
+    pool.dispose();
+    players.clear();
+    pool = newPool(mock(BinaryMessenger.class));
+    assertNull(pool.audioOutput.looper());
+
+    call("wakeSound", new HashMap<>());
+
+    Shadows.shadowOf(pool.audioOutput.looper()).idle();
+    assertTrue(pool.audioOutput.isPlayingSilence());
+  }
+
   // The sound output is kept awake for as long: it costs a quarter of a small core.
   @Test
   public void soundPlaysOnlyWhileAVideoWithASoundTrackPlaysUnmuted() {

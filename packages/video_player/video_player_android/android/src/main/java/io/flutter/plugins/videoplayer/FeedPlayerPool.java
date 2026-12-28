@@ -147,6 +147,11 @@ final class FeedPlayerPool implements MethodChannel.MethodCallHandler, Component
       result.success(null);
       return;
     }
+    if (call.method.equals("wakeSound")) {
+      audioOutput.keepAwake();
+      result.success(null);
+      return;
+    }
     if (call.method.equals("dispose")) {
       releasePlayers();
       result.success(null);
