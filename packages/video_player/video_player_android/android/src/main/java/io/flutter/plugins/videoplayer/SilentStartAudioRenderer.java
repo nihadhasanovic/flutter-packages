@@ -30,6 +30,7 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.source.SampleStream;
 import java.nio.ByteBuffer;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 /**
  * Media3's audio renderer, except that a video that starts muted keeps time by the system clock,
@@ -39,6 +40,9 @@ import java.util.function.BooleanSupplier;
  * Xiaomi 13 Lite, for sound nobody hears. While muted, the decoded sound is dropped as its time
  * comes instead of being written to an audio output, and an output that already holds sound starts
  * after the video's first frame. Muted means a volume of zero, which the player sends here.
+ *
+ * <p>The time starts at the frame on the screen. A video's first frame often stands at 66 to 80 ms,
+ * and with the time counted from 0 it stood still for as long before the next one was due.
  *
  * <p>A video unmuted while it plays goes on by the system clock until its sound is heard, and by
  * its sound from then on. Media3 would hold the picture until the sound was decoded and written: 40
@@ -56,6 +60,12 @@ import java.util.function.BooleanSupplier;
 @OptIn(markerClass = UnstableApi.class)
 final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
   private static final long MAX_JOIN_LEAD_US = 500_000;
+
+  /**
+   * The furthest a start skips ahead to the frame on the screen. Read from the next loop of the
+   * video already, that frame's time says nothing of this one.
+   */
+  private static final long MAX_SHOWN_FRAME_LEAD_US = 200_000;
 
   /**
    * The furthest the picture runs ahead of its sound. People notice sound that is late by more than
@@ -80,6 +90,7 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
 
   private final AudioSink audioSink;
   private final BooleanSupplier isOutputAwake;
+  private final LongSupplier shownFrameUs;
   private final StandaloneMediaClock systemClock = new StandaloneMediaClock(Clock.DEFAULT);
   private final FormatHolder skipFormatHolder = new FormatHolder();
   private final DecoderInputBuffer skipBuffer = DecoderInputBuffer.newNoDataInstance();
@@ -110,6 +121,10 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
   private long leadAtStartUs;
   private long lastHeardUs;
 
+  /**
+   * @param shownFrameUs the renderer time of the frame on the screen, or {@link C#TIME_UNSET} while
+   *     none was shown since the last load or seek; asked on the playback thread
+   */
   SilentStartAudioRenderer(
       @NonNull Context context,
       @NonNull MediaCodecAdapter.Factory codecAdapterFactory,
@@ -118,7 +133,8 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
       @Nullable Handler eventHandler,
       @Nullable AudioRendererEventListener eventListener,
       @NonNull AudioSink audioSink,
-      @NonNull BooleanSupplier isOutputAwake) {
+      @NonNull BooleanSupplier isOutputAwake,
+      @NonNull LongSupplier shownFrameUs) {
     super(
         context,
         codecAdapterFactory,
@@ -129,6 +145,7 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
         audioSink);
     this.audioSink = audioSink;
     this.isOutputAwake = isOutputAwake;
+    this.shownFrameUs = shownFrameUs;
   }
 
   @Override
@@ -167,8 +184,7 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
 
   @Override
   protected void onStarted() {
-    // From where the picture stopped, unless the system clock kept the time before.
-    if (isSilent && !keepsSystemTime) systemClock.resetPosition(getPositionUs());
+    if (isSilent) systemClock.resetPosition(silentStartUs());
     keepsSystemTime = isSilent;
     if (keepsSystemTime) {
       systemClock.start();
@@ -190,6 +206,17 @@ final class SilentStartAudioRenderer extends MediaCodecAudioRenderer {
       startedAtUs = nowUs();
       leadAtStartUs = pictureLeadUs;
     }
+  }
+
+  /** From where the picture stopped, or from the frame on the screen if it is further on. */
+  private long silentStartUs() {
+    long positionUs = getPositionUs();
+    long frameUs = shownFrameUs.getAsLong();
+    boolean isJustAhead =
+        frameUs != C.TIME_UNSET
+            && frameUs > positionUs
+            && frameUs - positionUs <= MAX_SHOWN_FRAME_LEAD_US;
+    return isJustAhead ? frameUs : positionUs;
   }
 
   @Override

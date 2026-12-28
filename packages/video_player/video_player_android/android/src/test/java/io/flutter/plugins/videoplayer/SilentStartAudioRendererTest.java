@@ -59,6 +59,7 @@ public class SilentStartAudioRendererTest {
 
   private final AudioSink audioSink = mock(AudioSink.class);
   private boolean isOutputAwake = true;
+  private long shownFrameUs = C.TIME_UNSET;
 
   @Before
   public void setUp() {
@@ -76,6 +77,25 @@ public class SilentStartAudioRendererTest {
 
     renderer.render(/* positionUs= */ 2_000_000, /* elapsedRealtimeUs= */ 2_000_000);
     assertTrue(renderer.isEnded());
+  }
+
+  @Test
+  public void aMutedVideoStartsAtTheFrameOnTheScreen() throws Exception {
+    shownFrameUs = 66_667;
+    SilentStartAudioRenderer renderer = startMuted();
+    assertEquals(66_667, renderer.getPositionUs());
+    SystemClock.sleep(100);
+    assertEquals(166_667, renderer.getPositionUs());
+
+    // Started again where it stopped, not at a frame behind it.
+    renderer.stop();
+    shownFrameUs = 133_333;
+    renderer.start();
+    assertEquals(166_667, renderer.getPositionUs());
+
+    // A frame of another loop.
+    shownFrameUs = 9_000_000;
+    assertEquals(0, startMuted().getPositionUs());
   }
 
   @Test
@@ -280,7 +300,8 @@ public class SilentStartAudioRendererTest {
             /* eventHandler= */ null,
             /* eventListener= */ null,
             audioSink,
-            () -> isOutputAwake);
+            () -> isOutputAwake,
+            () -> shownFrameUs);
     FakeSampleStream sound =
         new FakeSampleStream(
             new DefaultAllocator(/* trimOnReset= */ true, /* individualAllocationSize= */ 1024),
