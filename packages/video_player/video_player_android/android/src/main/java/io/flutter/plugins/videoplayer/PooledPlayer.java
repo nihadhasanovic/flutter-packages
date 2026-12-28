@@ -29,6 +29,7 @@ import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.LoadControl;
+import androidx.media3.exoplayer.analytics.AnalyticsListener;
 import androidx.media3.exoplayer.analytics.DefaultAnalyticsCollector;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
@@ -121,6 +122,9 @@ final class PooledPlayer
   /** Whether a video was ready on it: it keeps that one's decoders for the next. Main thread. */
   private boolean hasDecoders;
 
+  /** A video without sound, or one only played muted, leaves the player without. Main thread. */
+  private boolean hasSoundDecoder;
+
   /** It loads the clip that makes its decoders ahead ({@link #warmUp}). Main thread. */
   private boolean isWarmingUp;
 
@@ -184,6 +188,20 @@ final class PooledPlayer
     PlaybackMetrics.attach(player);
     vpm = new VpmAnalyticsListener("");
     player.addAnalyticsListener(vpm);
+    player.addAnalyticsListener(
+        new AnalyticsListener() {
+          @Override
+          public void onAudioDecoderInitialized(
+              @NonNull EventTime eventTime, @NonNull String decoder, long atMs, long tookMs) {
+            hasSoundDecoder = true;
+          }
+
+          @Override
+          public void onAudioDecoderReleased(
+              @NonNull EventTime eventTime, @NonNull String decoder) {
+            hasSoundDecoder = false;
+          }
+        });
     player.addListener(this);
     player.addVideoFrameMetadataListener(this);
     player.setAudioAttributes(
@@ -417,13 +435,14 @@ final class PooledPlayer
   }
 
   /**
-   * Makes the decoders of a player that is free ahead, if it has none: they are made for a tenth of
-   * a second of black and silence, and kept for its next video as a parked player's are. The first
-   * video of a player took 190 ms longer from its data to its first frame than the ones after it
-   * (Xiaomi 13 Lite, medians), and the first one opened after a launch or a return is always one.
+   * Makes the decoders of a player that is free ahead, if it lacks one: they are made for a tenth
+   * of a second of black and silence, and kept for its next video as a parked player's are. The
+   * first video of a player took 190 ms longer from its data to its first frame than the ones after
+   * it (Xiaomi 13 Lite, medians), and the first one opened after a launch or a return is always
+   * one.
    */
   void warmUp() {
-    if (hasDecoders || !isFree()) return;
+    if ((hasDecoders && hasSoundDecoder) || !isFree()) return;
     if (Vpm.isEnabled()) Vpm.log("warm up pool=" + id);
     isWarmingUp = true;
     isParked = true;
@@ -460,6 +479,8 @@ final class PooledPlayer
   private void endWarmUp() {
     if (Vpm.isEnabled()) Vpm.log("warm pool=" + id);
     isWarmingUp = false;
+    // Had the clip none either, it is not tried again at every rest of the grid.
+    hasSoundDecoder = true;
     park();
   }
 

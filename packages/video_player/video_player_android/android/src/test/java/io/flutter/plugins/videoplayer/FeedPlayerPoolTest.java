@@ -28,6 +28,7 @@ import androidx.media3.common.VideoSize;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.LoadControl;
 import androidx.media3.exoplayer.PlayerMessage;
+import androidx.media3.exoplayer.analytics.AnalyticsListener;
 import androidx.media3.exoplayer.analytics.PlayerId;
 import androidx.media3.exoplayer.hls.SampleQueueMappingException;
 import androidx.media3.exoplayer.source.MediaSource;
@@ -351,12 +352,29 @@ public class FeedPlayerPoolTest {
   @Test
   public void aPlayerWhoseDecodersWereFreedInTheBackgroundMakesThemAheadAgain() {
     call("prepare", load(0));
+    madeSoundDecoder(0);
     listener(players.get(0)).onPlaybackStateChanged(Player.STATE_READY);
     call("park", 0);
     pool.warmUpNextPlayer();
     verify(players.get(0), times(1)).prepare();
 
     pool.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND);
+    clearInvocations(players.get(0));
+    warmsUp(0);
+  }
+
+  // Made only once the next video with sound is there, it holds up that one's first picture.
+  @Test
+  public void aPlayerWhoseLastVideoHadNoSoundMakesItsSoundDecoderAhead() {
+    call("prepare", load(0));
+    AnalyticsListener decoders = madeSoundDecoder(0);
+    listener(players.get(0)).onPlaybackStateChanged(Player.STATE_READY);
+    call("park", 0);
+    call("prepare", load(0));
+    decoders.onAudioDecoderReleased(mock(AnalyticsListener.EventTime.class), "aac");
+    listener(players.get(0)).onPlaybackStateChanged(Player.STATE_READY);
+    call("park", 0);
+
     clearInvocations(players.get(0));
     warmsUp(0);
   }
@@ -772,6 +790,15 @@ public class FeedPlayerPoolTest {
       events.add(event.get("type") + " " + event.get("generation"));
     }
     return events;
+  }
+
+  private AnalyticsListener madeSoundDecoder(int player) {
+    ArgumentCaptor<AnalyticsListener> listener = ArgumentCaptor.forClass(AnalyticsListener.class);
+    verify(players.get(player), atLeastOnce()).addAnalyticsListener(listener.capture());
+    listener
+        .getValue()
+        .onAudioDecoderInitialized(mock(AnalyticsListener.EventTime.class), "aac", 0, 0);
+    return listener.getValue();
   }
 
   private static Player.Listener listener(ExoPlayer player) {
