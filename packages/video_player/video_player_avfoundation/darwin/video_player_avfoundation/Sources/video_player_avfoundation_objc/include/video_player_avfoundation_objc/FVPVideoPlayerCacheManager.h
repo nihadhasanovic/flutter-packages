@@ -65,8 +65,8 @@ NS_SWIFT_NAME(VideoPlayerCacheManager)
 
 /// Warms the shared disk cache for `uri` without creating an AVPlayerItem or allocating a
 /// decoder. `completion` is invoked with a non-nil error only on failure. With a `segmentCount`
-/// of 0 only the CDN's edge is asked for the video's first files, and nothing is stored. With
-/// `startsLow` it fetches what a player with a `lowStartForURL:` begins with, if there is one now.
+/// of 0 the video's playlists are kept in memory for its player, the CDN's edge fetches its first
+/// segment, and nothing is stored. With `startsLow` it fetches what a player with a `lowStartForURL:` begins with, if there is one now.
 - (void)preloadURL:(NSString *)uri
        segmentCount:(NSInteger)segmentCount
         httpHeaders:(NSDictionary<NSString *, NSString *> *)httpHeaders

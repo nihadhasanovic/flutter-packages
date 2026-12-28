@@ -52,6 +52,12 @@ extern NSTimeInterval const FVPSecondRoundDate;
 + (nullable NSURL *)qualityPlaylistURLInMasterPlaylist:(NSString *)masterPlaylist
                                                  atURL:(NSURL *)url;
 
+/// The lines of a playlist without empty ones and the spaces around them.
++ (NSArray<NSString *> *)linesOfPlaylist:(nullable NSString *)playlist;
+
+/// The addresses that a playlist names: of its qualities, or of its segments.
++ (NSArray<NSURL *> *)addressesInPlaylist:(NSString *)playlist atURL:(NSURL *)url;
+
 @end
 
 NS_ASSUME_NONNULL_END

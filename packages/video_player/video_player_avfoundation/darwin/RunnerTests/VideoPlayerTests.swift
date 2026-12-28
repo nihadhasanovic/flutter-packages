@@ -1110,7 +1110,9 @@ private let hlsAudioTestURI =
     let contents = String(String(repeating: "segment", count: size / 7 + 1).prefix(size))
     let origin = try StubServer(answers: [
       "\(clip)/\(name).m3u8": (
-        0.1, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\n720p/\(name)_720.m3u8\n"
+        0.1,
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,AVERAGE-BANDWIDTH=900\nlow/low.m3u8\n"
+          + "#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1800,BANDWIDTH=2000\n720p/\(name)_720.m3u8\n"
       ),
       "\(clip)/720p/\(name)_720.m3u8": (
         0,
@@ -1119,21 +1121,19 @@ private let hlsAudioTestURI =
       segment: (0.05, contents),
     ])
     let url = "http://127.0.0.1:\(origin.port)\(clip)/\(name).m3u8"
-    let blocks = stride(from: 0, to: size, by: 1_048_576)
+    let blocks = Array(stride(from: 0, to: size, by: 1_048_576))
     let storedBytes = SJMediaCacheServer.shared().countOfBytesAllCaches
 
     let asked = try await requests { _ in
       cacheManager.preloadURL(url, segmentCount: 0, httpHeaders: [:], startsLow: false) { #expect($0 == nil) }
       try await waitUntil {
-        origin.requestedPaths.lines.filter { $0 == segment }.count >= Array(blocks).count
+        origin.requestedPaths.lines.filter { $0 == segment }.count >= blocks.count
       }
     }
-    #expect(
-      asked == [
-        "\(clip)/\(name).m3u8",
-        "\(clip)/720p/\(name)_720.m3u8", "\(segment) bytes=0-0",
-        "\(clip)/\(name)_720.m3u8", "\(clip)/\(name)_720_00001.ts bytes=0-0",
-      ] + blocks.dropFirst().map { "\(segment) bytes=\($0)-\($0)" })
+    // Each file is named by the one before it, and none is guessed.
+    let playlists = ["\(clip)/\(name).m3u8", "\(clip)/720p/\(name)_720.m3u8"]
+    let firstBytes = blocks.map { "\(segment) bytes=\($0)-\($0)" }
+    #expect(asked == playlists + firstBytes)
     #expect(SJMediaCacheServer.shared().countOfBytesAllCaches == storedBytes)
 
     let loaded = try await requests { _ in
@@ -1155,8 +1155,9 @@ private let hlsAudioTestURI =
       file = try #require(URL(string: String(next), relativeTo: file)).absoluteURL
     }
     #expect(try await URLSession.shared.data(from: file).0 == Data(contents.utf8))
-    // One byte of each block for the tile, then each block.
-    #expect(origin.requestedPaths.lines.filter { $0 == segment }.count == 2 * Array(blocks).count)
+    // One byte of each block for the tile, then each block. The playlists were kept.
+    let segments = Array(repeating: segment, count: 2 * blocks.count)
+    #expect(origin.requestedPaths.lines.sorted() == [playlists[1]] + segments + [playlists[0]])
   }
 
   /// The CDN keeps a copy of a file for each kind of encoding asked for.

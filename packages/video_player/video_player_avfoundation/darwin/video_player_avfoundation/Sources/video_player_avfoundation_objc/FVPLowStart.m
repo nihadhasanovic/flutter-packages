@@ -149,6 +149,17 @@ NSTimeInterval const FVPSecondRoundDate = 24 * 60 * 60;
   return result;
 }
 
++ (NSArray<NSURL *> *)addressesInPlaylist:(NSString *)playlist atURL:(NSURL *)url {
+  NSMutableArray<NSURL *> *addresses = [NSMutableArray array];
+  for (NSString *line in [self linesOfPlaylist:playlist]) {
+    NSURL *address = [line hasPrefix:@"#"] ? nil : [NSURL URLWithString:line relativeToURL:url];
+    if (address != nil) {
+      [addresses addObject:address.absoluteURL];
+    }
+  }
+  return addresses;
+}
+
 + (NSArray<NSString *> *)linesOfPlaylist:(nullable NSString *)playlist {
   NSMutableArray<NSString *> *lines = [NSMutableArray array];
   for (NSString *part in
