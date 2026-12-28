@@ -1083,6 +1083,46 @@ private let hlsAudioTestURI =
     #expect(app.cacheManager === backgroundTask.cacheManager)
   }
 
+  @Test func noFileOfAStoredVideoStaysOpen() async throws {
+    let cacheManager = try listeningCacheManager()
+    let clip = "/clips/clip-o"
+    let origin = try StubServer(answers: [
+      "\(clip)/clip-o.m3u8": (
+        0, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\n720p/clip-o_720.m3u8\n"
+      ),
+      "\(clip)/720p/clip-o_720.m3u8": (
+        0,
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nclip-o_720_00001.ts\n#EXT-X-ENDLIST\n"
+      ),
+      "\(clip)/720p/clip-o_720_00001.ts": (0, "segment"),
+    ])
+    let url = "http://127.0.0.1:\(origin.port)\(clip)/clip-o.m3u8"
+    let openBefore = openCacheFiles()
+
+    let error: Error? = await withCheckedContinuation { continuation in
+      cacheManager.preloadURL(url, segmentCount: 1, httpHeaders: [:], startsLow: false) {
+        continuation.resume(returning: $0)
+      }
+    }
+
+    #expect(error == nil)
+    #expect(
+      SJMediaCacheServer.shared().isFullyStoredAsset(for: try #require(URL(string: url))))
+    // The library lets go of a segment after it has reported the end of its preload.
+    try await waitUntil { openCacheFiles().subtracting(openBefore).isEmpty }
+  }
+
+  /// The files of the cache server's segments that this process holds open.
+  private func openCacheFiles() -> Set<String> {
+    Set(
+      (0..<getdtablesize()).compactMap { file in
+        var path = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard fcntl(file, F_GETPATH, &path) != -1 else { return nil }
+        let name = String(cString: path)
+        return name.hasSuffix(".ts") ? name : nil
+      })
+  }
+
   @Test func downloadsBegunAheadOfAVideoThatIsLeftEndAndStoreNothing() async throws {
     let cacheManager = try listeningCacheManager()
     let clip = "/clips/clip-f"

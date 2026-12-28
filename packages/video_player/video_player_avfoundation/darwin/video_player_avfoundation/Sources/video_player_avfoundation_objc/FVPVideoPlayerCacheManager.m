@@ -12,12 +12,14 @@
 
 @import Network;
 @import QuartzCore;
+#import <objc/runtime.h>
 #import <os/lock.h>
 #import <stdatomic.h>
 #if TARGET_OS_IOS
 #import <UIKit/UIKit.h>
 #endif
 
+#import <SJMediaCacheServer/MCSAssetContent.h>
 #import <SJMediaCacheServer/MCSAssetManager.h>
 #import <SJMediaCacheServer/MCSCacheManager.h>
 #import <SJMediaCacheServer/MCSDownload.h>
@@ -53,6 +55,22 @@ static void FVPCancelPrefetchTask(id<MCSPrefetchTask> _Nullable task) {
   // A player for the same video often follows, and reads what the prefetch has written so far.
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     [task cancel];
+  });
+}
+
+/// SJMediaCacheServer 2.3.99 never closes the file it wrote a segment to: every downloaded segment
+/// kept one open until the app ended, and an app may have some thousands (4,864 on an iPhone 13).
+/// This closes it where the library closes what it read from. Neither happens while somebody still
+/// reads or writes the segment, and a download that goes on opens the file again at its end.
+static void FVPCloseWrittenSegments(void) {
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    Method closeRead = class_getInstanceMethod(MCSAssetContent.class, @selector(closeRead));
+    void (*original)(id, SEL) = (void (*)(id, SEL))method_getImplementation(closeRead);
+    method_setImplementation(closeRead, imp_implementationWithBlock(^(MCSAssetContent *content) {
+                               [content closeWrite];
+                               original(content, @selector(closeRead));
+                             }));
   });
 }
 
@@ -455,6 +473,7 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
     dispatch_async(FVPVideoPlayerCacheManager.cacheServerStartQueue, ^{
       // The library's downloader is of the class that is asked for it first.
       [FVPDownload shared];
+      FVPCloseWrittenSegments();
       SJMediaCacheServer *server = SJMediaCacheServer.shared;
       // Listens on 127.0.0.1. The library's default, the Wi-Fi address (for AirPlay), is gone once
       // the Wi-Fi is, and every device in the same network could use the server.
