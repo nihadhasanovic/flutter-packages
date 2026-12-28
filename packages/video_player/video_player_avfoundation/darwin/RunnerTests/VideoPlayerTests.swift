@@ -1160,6 +1160,32 @@ private let hlsAudioTestURI =
     #expect(origin.requestedPaths.lines.sorted() == [playlists[1]] + segments + [playlists[0]])
   }
 
+  /// AVPlayer asks for the first segment after two answers. It is begun before AVPlayer asks at all.
+  @Test func theFirstSegmentOfATileIsBegunAsItsPlayerIsMade() async throws {
+    let cacheManager = try listeningCacheManager()
+    let clip = "/clips/clip-g"
+    let segment = "\(clip)/720p/clip-g_720_00001.ts"
+    let origin = try StubServer(answers: [
+      "\(clip)/clip-g.m3u8": (
+        0, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\n720p/clip-g_720.m3u8\n"
+      ),
+      "\(clip)/720p/clip-g_720.m3u8": (
+        0, "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nclip-g_720_00001.ts\n#EXT-X-ENDLIST\n"
+      ),
+      segment: (0, "segment"),
+    ])
+    let url = "http://127.0.0.1:\(origin.port)\(clip)/clip-g.m3u8"
+    _ = try await requests { _ in
+      cacheManager.preloadURL(url, segmentCount: 0, httpHeaders: [:], startsLow: false) { _ in }
+      try await waitUntil { origin.requestedPaths.lines.contains(segment) }
+    }
+
+    let begun = try await requests { _ in
+      _ = cacheManager.resolvedURL(for: try #require(URL(string: url)))
+    }
+    #expect(begun == ["\(segment) bytes=0-6"])
+  }
+
   /// The CDN keeps a copy of a file for each kind of encoding asked for.
   @Test func aPreloadAsksForTheCopiesAVPlayerAsksFor() throws {
     let cacheManager = VideoPlayerCacheManager()

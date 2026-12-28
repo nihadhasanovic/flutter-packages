@@ -21,6 +21,7 @@
 #import <SJMediaCacheServer/MCSAssetManager.h>
 #import <SJMediaCacheServer/MCSCacheManager.h>
 #import <SJMediaCacheServer/MCSDownload.h>
+#import <SJMediaCacheServer/MCSRootDirectory.h>
 #import <SJMediaCacheServer/MCSURL.h>
 #import <SJMediaCacheServer/SJMediaCacheServer.h>
 
@@ -1109,6 +1110,7 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
     NSURL *proxyURL = [SJMediaCacheServer.shared proxyURLFromURL:url];
     if (proxyURL) {
       resolvedURL = proxyURL;
+      [self beginFirstSegmentOfNewVideo:url];
     }
   }
   if (os_log_type_enabled(FVPVideoPipelineLog(), OS_LOG_TYPE_DEBUG)) {
@@ -1118,6 +1120,24 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
                  stored, url.lastPathComponent);
   }
   return resolvedURL;
+}
+
+/// AVPlayer makes its first request about 30 ms after it was made, and one for a segment after two
+/// answers. If the playlists of `url` were kept, that segment is known now.
+- (void)beginFirstSegmentOfNewVideo:(NSURL *)url {
+  NSURL *segment = [self.firstSegments objectForKey:url];
+  // On a slow connection the video may start in its lowest quality.
+  if (segment == nil || [self isConnectionSlow]) {
+    return;
+  }
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    // The server has a folder for each video that it loaded before, and the segment in it.
+    NSString *path =
+        [MCSRootDirectory assetPathForFilename:[MCSURL.shared assetNameForURL:url]];
+    if (![NSFileManager.defaultManager fileExistsAtPath:path]) {
+      [self beginFirstSegment:segment];
+    }
+  });
 }
 
 + (NSURL *)internetURLForResolvedURL:(NSURL *)url {
