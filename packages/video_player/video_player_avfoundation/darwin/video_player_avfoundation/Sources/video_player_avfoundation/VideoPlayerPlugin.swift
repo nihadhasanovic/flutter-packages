@@ -70,8 +70,11 @@ public final class VideoPlayerPlugin: NSObject, FlutterPlugin, AVFoundationVideo
   private var nextPlayerIdentifier: Int64 = 1
   var playersByIdentifier: [Int64: FVPVideoPlayer] = [:]
   // Owns the SJMediaCacheServer-backed HTTP(S)/HLS proxy caching integration; see
-  // FVPVideoPlayerCacheManager for why that dependency is kept out of this Swift file.
-  private let cacheManager = VideoPlayerCacheManager()
+  // FVPVideoPlayerCacheManager for why that dependency is kept out of this Swift file. One for all
+  // engines, as the server is: a background task's engine took the server's handlers over, and once
+  // it ended nobody chose a video's quality or loaded ahead until the app was restarted.
+  private static let sharedCacheManager = VideoPlayerCacheManager()
+  let cacheManager = VideoPlayerPlugin.sharedCacheManager
   // Answers the app's playback metrics queries; see PlaybackMetrics.
   private var metricsChannel: FlutterMethodChannel?
   #if os(iOS)

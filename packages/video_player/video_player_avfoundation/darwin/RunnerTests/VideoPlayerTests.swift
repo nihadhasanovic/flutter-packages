@@ -1077,6 +1077,12 @@ private let hlsAudioTestURI =
     #expect(ended == paths)
   }
 
+  @Test func theEngineOfABackgroundTaskUsesTheAppsCacheManager() throws {
+    let app = try createInitializedPlugin()
+    let backgroundTask = try createInitializedPlugin()
+    #expect(app.cacheManager === backgroundTask.cacheManager)
+  }
+
   @Test func downloadsBegunAheadOfAVideoThatIsLeftEndAndStoreNothing() async throws {
     let cacheManager = try listeningCacheManager()
     let clip = "/clips/clip-f"
