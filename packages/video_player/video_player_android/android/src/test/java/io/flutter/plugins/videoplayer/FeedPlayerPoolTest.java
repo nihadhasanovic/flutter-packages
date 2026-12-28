@@ -361,6 +361,20 @@ public class FeedPlayerPoolTest {
     warmsUp(0);
   }
 
+  @Test
+  public void theClipOfAPlayerWhoseLastVideoLoopedDoesNotLoop() {
+    call("prepare", load(0));
+    call("setLooping", new HashMap<>(Map.of("player", 0, "looping", true)));
+    call("park", 0);
+
+    pool.warmUpNextPlayer();
+
+    InOrder order = inOrder(players.get(0));
+    order.verify(players.get(0)).setRepeatMode(Player.REPEAT_MODE_ALL);
+    order.verify(players.get(0)).setRepeatMode(Player.REPEAT_MODE_OFF);
+    order.verify(players.get(0)).setMediaSource(any(ProgressiveMediaSource.class));
+  }
+
   // A fling begins on a tile, whose video is loaded for a tap and let go as the grid moves.
   @Test
   public void aPlayerWhoseVideoWasNeverReadyMakesItsDecodersAhead() {

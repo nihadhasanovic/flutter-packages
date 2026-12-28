@@ -437,6 +437,8 @@ final class PooledPlayer
       roleAwareLoadControl.setLoadsUntilReady(true);
       roleAwareLoadControl.setPreloadBufferUs(C.MICROS_PER_SECOND);
     }
+    // Its last video looped: the clip was loaded five times over, until it filled a start's buffer.
+    player.setRepeatMode(Player.REPEAT_MODE_OFF);
     player.setMediaSource(warmUpClip(context));
     player.prepare();
   }
