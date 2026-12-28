@@ -22,10 +22,16 @@ import androidx.media3.exoplayer.hls.playlist.HlsPlaylist;
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParser;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 
@@ -66,6 +72,25 @@ final class PlaylistMemory {
 
   /** The same on a slow network, where they would hold up the covers of the grid's clips. */
   private static final int SLOW_NETWORK_SLOTS = 4;
+
+  /** The CDN's edge answers for a file it has within this, nine times in ten. */
+  @VisibleForTesting static final int EDGE_ANSWERS_MS = 150;
+
+  /** Starts the requests for the files beside a main playlist... */
+  private static final ScheduledExecutorService timer =
+      Executors.newSingleThreadScheduledExecutor();
+
+  /** ...each on a thread of its own. */
+  private static final ExecutorService besideThreads = Executors.newCachedThreadPool();
+
+  /** The clip's name in {@link #lastPlace}. */
+  private static final String NAME = "{name}";
+
+  /**
+   * Where the last clip had the playlist of the quality played first and that one's first segment,
+   * from its own folder on. Most clips of a grid have theirs there too.
+   */
+  @Nullable private static volatile List<String> lastPlace;
 
   private static final Semaphore slots = new Semaphore(SLOTS, true);
 
@@ -128,9 +153,15 @@ final class PlaylistMemory {
   }
 
   @VisibleForTesting
-  static synchronized void clear() {
+  static synchronized void clearAllButPlace() {
     playlists.clear();
     filesInCdn.clear();
+  }
+
+  @VisibleForTesting
+  static synchronized void clear() {
+    clearAllButPlace();
+    lastPlace = null;
   }
 
   /**
@@ -139,12 +170,31 @@ final class PlaylistMemory {
    * to load. The requests are flagged so the bandwidth meter skips them: a body of a few hundred
    * bytes is a noisy sample that could move the variant ABR picks. Blocks: call off the main
    * thread.
+   *
+   * <p>On a fast network the files played first are asked for beside a main playlist that has not
+   * come after {@link #EDGE_ANSWERS_MS}. The CDN's edge has not got it then, nor the clip's other
+   * files (343 of 368 clips), each named only by the one before it and 140-430 ms away: the
+   * segment's byte came 619 ms after the clip's turn (p50), against 116 for the clips it has. Not
+   * at once: each request may open a connection, and those clips came later for it.
    */
   static void prefetch(
       @NonNull DataSource.Factory network, @NonNull Uri uri, long bitrateEstimate)
       throws IOException {
     DataSource source = network.createDataSource();
-    HlsPlaylist playlist = fetchPlaylist(source, uri);
+    ScheduledFuture<?> filesBeside = null;
+    if (SharedBandwidthMeter.takesManySmallFiles(bitrateEstimate)) {
+      filesBeside =
+          timer.schedule(
+              () -> askForFilesBeside(network, uri),
+              EDGE_ANSWERS_MS,
+              TimeUnit.MILLISECONDS);
+    }
+    HlsPlaylist playlist;
+    try {
+      playlist = fetchPlaylist(source, uri);
+    } finally {
+      if (filesBeside != null) filesBeside.cancel(false);
+    }
     if (playlist instanceof HlsMediaPlaylist) {
       loadIntoCdn(source, (HlsMediaPlaylist) playlist);
     } else if (playlist instanceof HlsMultivariantPlaylist) {
@@ -153,15 +203,79 @@ final class PlaylistMemory {
                   (HlsMultivariantPlaylist) playlist, bitrateEstimate, /* cachedSegments= */ null)
               .mediaPlaylistUrls;
       for (Uri mediaPlaylist : mediaPlaylists) {
-        if (get(mediaPlaylist) != null) {
+        byte[] kept = get(mediaPlaylist);
+        boolean isPlayedFirst = mediaPlaylist.equals(mediaPlaylists.get(0));
+        if (kept != null && !isPlayedFirst) {
           continue;
         }
-        HlsPlaylist fetched = fetchPlaylist(source, mediaPlaylist);
-        if (mediaPlaylist.equals(mediaPlaylists.get(0))) {
-          loadIntoCdn(source, (HlsMediaPlaylist) fetched);
+        HlsPlaylist media =
+            kept == null
+                ? fetchPlaylist(source, mediaPlaylist)
+                : new HlsPlaylistParser().parse(mediaPlaylist, new ByteArrayInputStream(kept));
+        if (isPlayedFirst) {
+          rememberPlace(uri, mediaPlaylist, (HlsMediaPlaylist) media);
+          loadIntoCdn(source, (HlsMediaPlaylist) media);
         }
       }
     }
+  }
+
+  /**
+   * Asks for the playlist and the first segment that the clip with the main playlist {@code uri}
+   * plays first, where the last clip had them, all at once. A playlist found there is kept; a wrong
+   * guess is refused. Does not block.
+   */
+  private static void askForFilesBeside(@NonNull DataSource.Factory network, @NonNull Uri uri) {
+    List<String> place = lastPlace;
+    String name = nameOf(uri);
+    if (place == null || name == null) {
+      return;
+    }
+    Uri playlist = UriUtil.resolveToUri(uri.toString(), place.get(0).replace(NAME, name));
+    Uri segment = UriUtil.resolveToUri(uri.toString(), place.get(1).replace(NAME, name));
+    if (get(playlist) == null) {
+      besideThreads.execute(
+          () -> tryQuietly(() -> fetchPlaylist(network.createDataSource(), playlist)));
+    }
+    if (!isInCdn(segment)) {
+      besideThreads.execute(
+          () -> tryQuietly(() -> loadIntoCdn(network.createDataSource(), segment, 0)));
+    }
+  }
+
+  private interface Request {
+    void send() throws IOException;
+  }
+
+  private static void tryQuietly(Request request) {
+    try {
+      request.send();
+    } catch (IOException | RuntimeException e) {
+      // Not there, or no network: the clip's own playlists name its files. Thrown on this
+      // thread, anything else would end the app for a request that is only a head start.
+    }
+  }
+
+  private static void rememberPlace(Uri uri, Uri playlist, HlsMediaPlaylist media) {
+    String name = nameOf(uri);
+    String folder = uri.toString().substring(0, uri.toString().lastIndexOf('/') + 1);
+    if (name == null || media.segments.isEmpty() || !playlist.toString().startsWith(folder)) {
+      return;
+    }
+    String segment = UriUtil.resolve(media.baseUri, media.segments.get(0).url);
+    if (segment.startsWith(folder)) {
+      lastPlace =
+          Arrays.asList(
+              playlist.toString().substring(folder.length()).replace(name, NAME),
+              segment.substring(folder.length()).replace(name, NAME));
+    }
+  }
+
+  /** The clip's name: its main playlist's, without the ending. */
+  @Nullable
+  private static String nameOf(Uri uri) {
+    String file = uri.getLastPathSegment();
+    return file != null && file.endsWith(".m3u8") ? file.substring(0, file.length() - 5) : null;
   }
 
   /**
@@ -180,10 +294,16 @@ final class PlaylistMemory {
     }
     HlsMediaPlaylist.Segment first = playlist.segments.get(0);
     Uri uri = UriUtil.resolveToUri(playlist.baseUri, first.url);
-    fetch(source, oneByte(uri, first.byteRangeOffset));
+    if (!isInCdn(uri)) {
+      loadIntoCdn(source, uri, first.byteRangeOffset);
+    }
+  }
+
+  private static void loadIntoCdn(DataSource source, Uri uri, long offset) throws IOException {
+    fetch(source, oneByte(uri, offset));
     setInCdn(uri);
     try {
-      fetch(source, oneByte(uri, first.byteRangeOffset + FirstMebibyteDataSource.MEBIBYTE));
+      fetch(source, oneByte(uri, offset + FirstMebibyteDataSource.MEBIBYTE));
     } catch (IOException e) {
       // A smaller file, most often.
     }

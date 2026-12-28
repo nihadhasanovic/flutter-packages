@@ -26,9 +26,11 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import org.junit.After;
@@ -52,7 +54,7 @@ public final class PlaylistMemoryTest {
   private static final long FAST_NETWORK = NetworkPriority.FAST_NETWORK_BPS;
 
   /** Serves fixed bodies by URI and records what was opened. */
-  private static final class FakeNetwork implements DataSource {
+  private static class FakeNetwork implements DataSource {
     final Map<Uri, byte[]> bodies = new HashMap<>();
     final List<DataSpec> opened = new ArrayList<>();
     private byte[] body;
@@ -148,6 +150,82 @@ public final class PlaylistMemoryTest {
     FakeNetwork slow = networkWithTwoVariants();
     PlaylistMemory.prefetch(() -> slow, MASTER, SLOW);
     assertEquals(Arrays.asList(MASTER, V360, S360, S360, V720), slow.openedUris());
+  }
+
+  // The CDN's edge has not got the clip's other files then either.
+  @Test
+  public void aLateMainPlaylistHasTheClipsOtherFilesAskedForWhereTheLastClipHadThem()
+      throws Exception {
+    FakeNetwork last = networkWithTwoVariants();
+    PlaylistMemory.prefetch(() -> last, MASTER, FAST);
+
+    FakeNetwork next = networkWithTwoVariants();
+    Uri main = Uri.parse("https://cdn.example/next/def.m3u8");
+    Uri playlist = Uri.parse("https://cdn.example/next/def_720.m3u8");
+    Uri segment = Uri.parse("https://cdn.example/next/def_720_1.ts");
+    next.bodies.put(playlist, next.bodies.get(V720));
+    next.bodies.put(segment, bytes("segment"));
+    // The main playlist's answer comes only once the others were asked for.
+    CountDownLatch others = new CountDownLatch(2);
+    FakeNetwork slow =
+        new FakeNetwork() {
+          @Override
+          public long open(@NonNull DataSpec dataSpec) throws IOException {
+            try {
+              assertTrue(others.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+              throw new AssertionError(e);
+            }
+            throw new IOException("offline");
+          }
+        };
+    AtomicInteger sources = new AtomicInteger();
+    DataSource.Factory network =
+        () ->
+            sources.getAndIncrement() == 0
+                ? slow
+                : new FakeNetwork() {
+                  @Override
+                  public long open(@NonNull DataSpec dataSpec) throws IOException {
+                    bodies.putAll(next.bodies);
+                    if (dataSpec.position == 0) others.countDown();
+                    return super.open(dataSpec);
+                  }
+                };
+
+    assertThrows(
+        IOException.class, () -> PlaylistMemory.prefetch(network, main, FAST_NETWORK));
+    for (int i = 0; i < 100; i++) {
+      if (PlaylistMemory.get(playlist) != null && PlaylistMemory.isInCdn(segment)) break;
+      Thread.sleep(20);
+    }
+
+    assertTrue(PlaylistMemory.get(playlist) != null);
+    assertTrue(PlaylistMemory.isInCdn(segment));
+  }
+
+  @Test
+  public void aMainPlaylistThatComesInTimeHasNothingAskedForBesideIt() throws Exception {
+    FakeNetwork last = networkWithTwoVariants();
+    PlaylistMemory.prefetch(() -> last, MASTER, FAST);
+    PlaylistMemory.clearAllButPlace();
+
+    FakeNetwork network = networkWithTwoVariants();
+    PlaylistMemory.prefetch(() -> network, MASTER, FAST_NETWORK);
+    Thread.sleep(PlaylistMemory.EDGE_ANSWERS_MS + 50);
+
+    assertEquals(Arrays.asList(MASTER, V720, S720, S720, V360), network.openedUris());
+  }
+
+  @Test
+  public void aPlaylistKeptBeforeItsMainOneStillHasTheCdnLoadItsSegment() throws IOException {
+    FakeNetwork network = networkWithTwoVariants();
+    PlaylistMemory.put(V720, network.bodies.get(V720));
+
+    PlaylistMemory.prefetch(() -> network, MASTER, FAST);
+
+    assertEquals(Arrays.asList(MASTER, S720, S720, V360), network.openedUris());
+    assertTrue(PlaylistMemory.isInCdn(S720));
   }
 
   private static FakeNetwork networkWithTwoVariants() {
