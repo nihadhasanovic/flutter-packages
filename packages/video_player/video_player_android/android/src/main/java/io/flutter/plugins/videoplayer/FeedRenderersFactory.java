@@ -12,6 +12,7 @@ import android.view.Choreographer;
 import androidx.annotation.NonNull;
 import androidx.annotation.OptIn;
 import androidx.annotation.VisibleForTesting;
+import androidx.media3.common.C;
 import androidx.media3.common.ColorInfo;
 import androidx.media3.common.Flags;
 import androidx.media3.common.Format;
@@ -21,6 +22,7 @@ import androidx.media3.common.util.ExperimentalApi;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.exoplayer.DecoderReuseEvaluation;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
+import androidx.media3.exoplayer.ExoPlaybackException;
 import androidx.media3.exoplayer.Renderer;
 import androidx.media3.exoplayer.audio.AudioRendererEventListener;
 import androidx.media3.exoplayer.audio.AudioSink;
@@ -65,6 +67,9 @@ final class FeedRenderersFactory extends DefaultRenderersFactory {
   @VisibleForTesting final BooleanSupplier givesUpOnHungDecoder;
 
   private final FeedAudioTracks audioTracks;
+
+  /** See {@link SilentStartAudioRenderer}. Playback thread. */
+  private long shownFrameUs = C.TIME_UNSET;
 
   /**
    * Main thread: the pacing samples the main thread's choreographer. While {@code
@@ -139,7 +144,8 @@ final class FeedRenderersFactory extends DefaultRenderersFactory {
             eventHandler,
             eventListener,
             audioSink,
-            audioTracks::isOutputAwake));
+            audioTracks::isOutputAwake,
+            () -> shownFrameUs));
   }
 
   @Override
@@ -166,9 +172,24 @@ final class FeedRenderersFactory extends DefaultRenderersFactory {
   }
 
   /** Media3's video renderer, keeping its decoder for more of the feed's videos. */
-  private static final class ReusingVideoRenderer extends MediaCodecVideoRenderer {
+  private final class ReusingVideoRenderer extends MediaCodecVideoRenderer {
     ReusingVideoRenderer(MediaCodecVideoRenderer.Builder builder) {
       super(builder);
+    }
+
+    @Override
+    protected void onPositionReset(
+        long positionUs, boolean joining, boolean sampleStreamIsResetToKeyFrame)
+        throws ExoPlaybackException {
+      shownFrameUs = C.TIME_UNSET;
+      super.onPositionReset(positionUs, joining, sampleStreamIsResetToKeyFrame);
+    }
+
+    @Override
+    protected void renderOutputBufferV21(
+        @NonNull MediaCodecAdapter codec, int index, long presentationTimeUs, long releaseTimeNs) {
+      super.renderOutputBufferV21(codec, index, presentationTimeUs, releaseTimeNs);
+      shownFrameUs = presentationTimeUs + getOutputStreamOffsetUs();
     }
 
     /**

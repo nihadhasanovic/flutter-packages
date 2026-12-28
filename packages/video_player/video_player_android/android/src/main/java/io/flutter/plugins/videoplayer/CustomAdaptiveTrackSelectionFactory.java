@@ -9,6 +9,8 @@ import androidx.media3.exoplayer.upstream.BandwidthMeter;
 
 import com.google.common.collect.ImmutableList;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 @UnstableApi
 public class CustomAdaptiveTrackSelectionFactory extends AdaptiveTrackSelection.Factory {
 
@@ -17,6 +19,8 @@ public class CustomAdaptiveTrackSelectionFactory extends AdaptiveTrackSelection.
     private volatile CacheDataSourceFactory cacheDataSourceFactory;
     private final VideoPlayerLoggerOptions loggerOptions;
     private volatile VideoPlayerBufferOptions bufferOptions;
+    // A selection is made for each repeat of a video too.
+    private volatile AtomicBoolean isPastStart = new AtomicBoolean();
 
     public CustomAdaptiveTrackSelectionFactory(String assetUrl, CacheDataSourceFactory cacheDataSourceFactory, VideoPlayerLoggerOptions loggerOptions, VideoPlayerBufferOptions bufferOptions) {
         this.assetUrl = assetUrl;
@@ -30,6 +34,7 @@ public class CustomAdaptiveTrackSelectionFactory extends AdaptiveTrackSelection.
         this.assetUrl = assetUrl;
         this.cacheDataSourceFactory = cacheDataSourceFactory;
         this.bufferOptions = bufferOptions;
+        isPastStart = new AtomicBoolean();
     }
 
     @OptIn(markerClass = UnstableApi.class)
@@ -57,7 +62,8 @@ public class CustomAdaptiveTrackSelectionFactory extends AdaptiveTrackSelection.
                 Clock.DEFAULT,
                 assetUrl,
                 cacheDataSourceFactory,
-                loggerOptions
+                loggerOptions,
+                isPastStart
         );  // Pass assetUrl here
     }
 }

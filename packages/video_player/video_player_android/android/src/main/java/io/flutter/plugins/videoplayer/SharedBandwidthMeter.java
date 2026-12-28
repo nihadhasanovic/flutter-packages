@@ -32,7 +32,19 @@ final class SharedBandwidthMeter {
   /** Above Media3's start for Wi-Fi in any country: a slower memory would only lower it. */
   private static final long MIN_START_BPS = 5_000_000;
 
+  /**
+   * On a measured network slower than this a video starts in a lower quality, and gets its best one
+   * from the second segment on: the first segment of the best one kept the cover up meanwhile.
+   */
+  @VisibleForTesting static final long SLOW_NETWORK_BPS = 8_000_000;
+
+  /** Share of a slow network's speed a video's first segment may take. */
+  private static final double SLOW_START_FRACTION = 0.3;
+
   @Nullable private static DefaultBandwidthMeter meter;
+
+  /** Whether the meter has measured the network the phone is on: it reports a guess until then. */
+  @VisibleForTesting static volatile boolean isMeasured;
 
   private SharedBandwidthMeter() {}
 
@@ -42,7 +54,9 @@ final class SharedBandwidthMeter {
       meter = builder(context).build();
       Context app = context.getApplicationContext();
       if (app != null) { // Null for a mocked context, in tests.
-        meter.addEventListener(new Handler(Looper.getMainLooper()), new WifiSpeedKeeper(app)::keep);
+        Handler mainThread = new Handler(Looper.getMainLooper());
+        meter.addEventListener(mainThread, new WifiSpeedKeeper(app)::keep);
+        meter.addEventListener(mainThread, new MeasurementCounter(app)::count);
       }
     }
     return meter;
@@ -68,6 +82,48 @@ final class SharedBandwidthMeter {
     return start >= MIN_START_BPS
         ? Math.min(start, NetworkPriority.FAST_NETWORK_BPS - 1)
         : C.TIME_UNSET;
+  }
+
+  /** The highest bitrate a video starts with at the meter's estimate {@code estimateBps}. */
+  static double startBudgetBps(long estimateBps) {
+    boolean isSlow = isMeasured && estimateBps < SLOW_NETWORK_BPS;
+    return estimateBps
+        * (isSlow ? SLOW_START_FRACTION : ExactHlsSegmentDownloader.BANDWIDTH_FRACTION);
+  }
+
+  /** Tells {@link #isMeasured} from the samples since the type of network changed. */
+  @VisibleForTesting
+  static final class MeasurementCounter {
+    // Media3's meter reports a measured speed from one of these on.
+    @VisibleForTesting static final long MEASURED_BYTES = 512 * 1024;
+    private static final long MEASURED_MS = 2_000;
+
+    private final Context app;
+    private int networkType = C.NETWORK_TYPE_UNKNOWN;
+    private int samples;
+    private long bytes;
+    private long loadingMs;
+
+    MeasurementCounter(@NonNull Context app) {
+      this.app = app;
+    }
+
+    void count(int elapsedMs, long bytesTransferred, long bitrateEstimate) {
+      int type = NetworkTypeObserver.getInstance(app).getNetworkType();
+      if (type != networkType) {
+        // The meter tells its guess for the new type at once.
+        networkType = type;
+        samples = 0;
+        bytes = 0;
+        loadingMs = 0;
+        isMeasured = false;
+        return;
+      }
+      samples++;
+      bytes += bytesTransferred;
+      loadingMs += elapsedMs;
+      isMeasured = samples >= 2 && (bytes >= MEASURED_BYTES || loadingMs >= MEASURED_MS);
+    }
   }
 
   /** Keeps the speed on Wi-Fi for the next launch, now and then. */

@@ -304,6 +304,25 @@ public class VideoPlayerPluginTest {
     }
   }
 
+  // Posted, it waited behind the start of the app's Dart code, and Home showed the video's cover.
+  @Test
+  public void aLaunchVideoWithItsPlaylistsInTheCache_loadsAtOnce() {
+    try (MockedConstruction<FeedPlayerPool> pools = mockConstruction(FeedPlayerPool.class)) {
+      VideoPlayerPlugin enginePlugin = new VideoPlayerPlugin();
+      enginePlugin.onAttachedToEngine(engineBinding(RuntimeEnvironment.getApplication()));
+      Map<String, Object> poolSetup = new HashMap<>();
+      LaunchDownload.Video launch =
+          new LaunchDownload.Video(
+              "https://example.com/launch.m3u8", mock(ExactHlsSegmentDownloader.class), poolSetup);
+      launch.playlistsCached.complete(null);
+
+      shadowOf(Looper.getMainLooper()).pause();
+      enginePlugin.takeOver(launch);
+
+      verify(pools.constructed().get(0)).loadAtLaunch(launch.uri, poolSetup);
+    }
+  }
+
   @Test
   public void theLaunchDownload_isHandedToThePlayerWhileItRuns() {
     VideoPlayerPlugin enginePlugin = new VideoPlayerPlugin();
