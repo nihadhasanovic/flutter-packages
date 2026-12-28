@@ -1247,6 +1247,11 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
                                 forPreloadOf:uri
                                 segmentCount:lowPlaylistURL != nil ? 1 : segmentCount
                                   completion:finish];
+                        // Canceled before its turn, it ends without calling its completion.
+                        [(NSOperation *)manager.prefetchTasksByURL[uri]
+                            setCompletionBlock:^{
+                              dispatch_async(dispatch_get_main_queue(), done);
+                            }];
                       });
                     }];
   }];
@@ -1260,7 +1265,12 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
         self.waitingLowPreloads.firstObject;
     [self.waitingLowPreloads removeObjectAtIndex:0];
     self.runningLowPreloadCount++;
+    __block BOOL isRunning = YES;
     preload(self, ^{
+      if (!isRunning) {
+        return;
+      }
+      isRunning = NO;
       self.runningLowPreloadCount--;
       [self runWaitingLowPreloads];
     });

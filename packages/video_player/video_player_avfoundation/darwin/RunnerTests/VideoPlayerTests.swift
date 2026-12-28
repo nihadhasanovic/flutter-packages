@@ -1509,6 +1509,43 @@ private let hlsAudioTestURI =
     #expect(origins.map { $0.requestedPaths.lines.isEmpty } == (0..<4).map { $0 == waiting })
   }
 
+  // The cache server ends a prefetch that is canceled before its turn without an answer.
+  @Test func lowStartsCanceledInTheCacheServersQueueGiveTheirPlacesBack() async throws {
+    let cacheManager = try await cacheManager(measuring: [5_000_000, 5_000_000])
+    // They take both turns of the cache server for a second.
+    let slow = try (1...2).map {
+      try StubServer(answers: [
+        "/slow-\($0).m3u8": (
+          1, "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nslow.ts\n#EXT-X-ENDLIST\n"
+        ),
+        "/slow.ts": (0, "segment"),
+      ])
+    }
+    var slowPreloadsDone = 0
+    for (index, server) in slow.enumerated() {
+      cacheManager.preloadURL(
+        "http://127.0.0.1:\(server.port)/slow-\(index + 1).m3u8", segmentCount: 1,
+        httpHeaders: [:], startsLow: false) { _ in slowPreloadsDone += 1 }
+    }
+    let origins = try (1...3).map { try origin(of: "clip-turn-\($0)") }
+    let addresses = origins.enumerated().map {
+      "http://127.0.0.1:\($1.port)/clips/clip-turn-\($0 + 1)/clip-turn-\($0 + 1).m3u8"
+    }
+    for address in addresses {
+      cacheManager.preloadURL(address, segmentCount: 1, httpHeaders: [:], startsLow: true) { _ in }
+    }
+    // The first two know what to fetch after 100 ms and wait for the cache server.
+    try await Task.sleep(nanoseconds: 500_000_000)
+    #expect(origins.map { $0.requestedPaths.lines.isEmpty } == [false, false, true])
+    #expect(slowPreloadsDone == 0)
+    addresses.prefix(2).forEach { cacheManager.cancelPreload(forURL: $0) }
+
+    try await waitUntil { slowPreloadsDone == 2 }
+    try await waitUntil {
+      origins[2].requestedPaths.lines.contains { $0.hasSuffix("clip-turn-3_360_00001.ts") }
+    }
+  }
+
   @Test func aPreloadCanceledBeforeItKnowsItsSegmentFetchesNone() async throws {
     let cacheManager = try await cacheManager(measuring: [5_000_000, 5_000_000])
     let name = "clip-left"
