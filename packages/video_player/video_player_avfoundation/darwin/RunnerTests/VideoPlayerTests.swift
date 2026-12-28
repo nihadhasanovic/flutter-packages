@@ -1127,13 +1127,16 @@ private let hlsAudioTestURI =
     let asked = try await requests { _ in
       cacheManager.preloadURL(url, segmentCount: 0, httpHeaders: [:], startsLow: false) { #expect($0 == nil) }
       try await waitUntil {
-        origin.requestedPaths.lines.filter { $0 == segment }.count >= blocks.count
+        origin.requestedPaths.lines.filter { $0 == segment }.count >= max(blocks.count, 2)
       }
     }
-    // Each file is named by the one before it, and none is guessed.
-    let playlists = ["\(clip)/\(name).m3u8", "\(clip)/720p/\(name)_720.m3u8"]
-    let firstBytes = blocks.map { "\(segment) bytes=\($0)-\($0)" }
-    #expect(asked == playlists + firstBytes)
+    // The files in both places are asked for with the master playlist. How many blocks follow the
+    // second is only known from an answer.
+    let likelyFiles = ["\(clip)/720p/\(name)_720", "\(clip)/\(name)_720"].flatMap {
+      ["\($0).m3u8", "\($0)_00001.ts bytes=0-0", "\($0)_00001.ts bytes=1048576-1048576"]
+    }
+    let otherBlocks = blocks.dropFirst(2).map { "\(segment) bytes=\($0)-\($0)" }
+    #expect(asked == ["\(clip)/\(name).m3u8"] + likelyFiles + otherBlocks)
     #expect(SJMediaCacheServer.shared().countOfBytesAllCaches == storedBytes)
 
     let loaded = try await requests { _ in
@@ -1156,8 +1159,49 @@ private let hlsAudioTestURI =
     }
     #expect(try await URLSession.shared.data(from: file).0 == Data(contents.utf8))
     // One byte of each block for the tile, then each block. The playlists were kept.
-    let segments = Array(repeating: segment, count: 2 * blocks.count)
-    #expect(origin.requestedPaths.lines.sorted() == [playlists[1]] + segments + [playlists[0]])
+    let segments = Array(repeating: segment, count: max(blocks.count, 2) + blocks.count)
+    let otherSegment = "\(clip)/\(name)_720_00001.ts"
+    #expect(
+      origin.requestedPaths.lines.sorted()
+        == ["\(clip)/720p/\(name)_720.m3u8"] + segments
+        + ["\(clip)/\(name).m3u8", "\(clip)/\(name)_720.m3u8", otherSegment, otherSegment])
+  }
+
+  @Test func theFilesOfATileInNoKnownPlaceAreAskedForAsTheyAreNamed() async throws {
+    let cacheManager = try listeningCacheManager()
+    let clip = "/clips/clip-h"
+    let origin = try StubServer(answers: [
+      "\(clip)/clip-h.m3u8": (
+        0.1, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\n540p/index.m3u8\n"
+      ),
+      "\(clip)/540p/index.m3u8": (
+        0, "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nfirst.ts\n#EXT-X-ENDLIST\n"
+      ),
+      "\(clip)/540p/first.ts": (0, "segment"),
+      // Refused: there are none.
+      "\(clip)/720p/clip-h_720_00001.ts": (0, ""),
+      "\(clip)/clip-h_720_00001.ts": (0, ""),
+      "\(clip)/540p/00001.ts": (0, ""),
+    ])
+    let url = "http://127.0.0.1:\(origin.port)\(clip)/clip-h.m3u8"
+
+    let asked = try await requests { _ in
+      cacheManager.preloadURL(url, segmentCount: 0, httpHeaders: [:], startsLow: false) { _ in }
+      try await waitUntil { origin.requestedPaths.lines.contains("\(clip)/540p/first.ts") }
+    }
+    #expect(
+      asked.suffix(5) == [
+        "\(clip)/540p/index.m3u8", "\(clip)/540p/00001.ts bytes=0-0",
+        "\(clip)/540p/00001.ts bytes=1048576-1048576", "\(clip)/540p/first.ts bytes=0-0",
+        "\(clip)/540p/first.ts bytes=1048576-1048576",
+      ])
+
+    let begun = try await requests { _ in
+      // The files of a tile are asked for once.
+      cacheManager.preloadURL(url, segmentCount: 0, httpHeaders: [:], startsLow: false) { _ in }
+      _ = cacheManager.resolvedURL(for: try #require(URL(string: url)))
+    }
+    #expect(begun == ["\(clip)/540p/first.ts bytes=0-6"])
   }
 
   /// AVPlayer asks for the first segment after two answers. It is begun before AVPlayer asks at all.

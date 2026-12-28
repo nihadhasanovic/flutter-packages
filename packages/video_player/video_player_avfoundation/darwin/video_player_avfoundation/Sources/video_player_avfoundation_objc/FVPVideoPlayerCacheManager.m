@@ -304,10 +304,11 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
 }
 
 /// Downloads a playlist for a video that may be opened: it waits until the cache server asks for it.
-- (void)keepPlaylist:(NSURLRequest *)request textHandler:(void (^)(NSString *text))textHandler {
+/// Returns NO if it was begun before.
+- (BOOL)keepPlaylist:(NSURLRequest *)request textHandler:(void (^)(NSString *text))textHandler {
   @synchronized(self) {
     if (_downloadsAhead[request.URL] != nil) {
-      return;
+      return NO;
     }
     [self addDownloadAhead:[self downloadAheadWithRequest:request
                                                     range:nil
@@ -318,6 +319,7 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
       [self dropDownloadAheadForURL:_keptPlaylists.firstObject];
     }
   }
+  return YES;
 }
 
 - (void)addDownloadAhead:(FVPDownloadAhead *)ahead {
@@ -718,31 +720,65 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
 }
 
 /// Fetches the playlists of a video that may be opened, which the cache server then finds here, and
-/// has the CDN's edge fetch the first segment they name.
+/// has the CDN's edge fetch the first segment they name. Each names the next, and a tile is often
+/// tapped before the last of them is there, so the files in both places where videos had them last
+/// are asked for with the master playlist, as in `askAheadOfPlaylistRequest:`.
 - (void)keepPlaylistsOfVideo:(NSURL *)url {
+  NSURL *folder = url.URLByDeletingLastPathComponent;
+  NSMutableArray<NSURL *> *likelyPlaylists = [NSMutableArray array];
+  for (NSString *path in self.qualityPlaylistPaths) {
+    [likelyPlaylists addObject:[self playlistAtPath:path ofVideo:folder]];
+  }
   __weak typeof(self) weakSelf = self;
-  [FVPDownload.shared
+  BOOL begun = [FVPDownload.shared
       keepPlaylist:[self requestForURL:url]
        textHandler:^(NSString *master) {
          NSURL *playlistURL = [weakSelf preferredQualityInMasterPlaylist:master atURL:url];
-         if (playlistURL == nil) {
+         for (NSURL *likelyPlaylist in likelyPlaylists) {
+           if (![likelyPlaylist isEqual:playlistURL]) {
+             [FVPDownload.shared dropDownloadAheadForURL:likelyPlaylist];
+           }
+         }
+         if (playlistURL != nil && ![likelyPlaylists containsObject:playlistURL]) {
+           [weakSelf keepQualityPlaylist:playlistURL ofVideo:url];
+         }
+       }];
+  if (!begun) {
+    return;
+  }
+  for (NSURL *likelyPlaylist in likelyPlaylists) {
+    [self keepQualityPlaylist:likelyPlaylist ofVideo:url];
+  }
+}
+
+- (void)keepQualityPlaylist:(NSURL *)playlistURL ofVideo:(NSURL *)url {
+  NSURL *likelySegment = [self firstSegmentOfPlaylist:playlistURL];
+  __weak typeof(self) weakSelf = self;
+  [FVPDownload.shared
+      keepPlaylist:[self requestForURL:playlistURL]
+       textHandler:^(NSString *playlist) {
+         typeof(self) strongSelf = weakSelf;
+         NSURL *segment = [FVPLowStart addressesInPlaylist:playlist atURL:playlistURL].firstObject;
+         if (strongSelf == nil || segment == nil) {
            return;
          }
-         [FVPDownload.shared
-             keepPlaylist:[weakSelf requestForURL:playlistURL]
-              textHandler:^(NSString *playlist) {
-                NSURL *segment = [FVPLowStart addressesInPlaylist:playlist
-                                                            atURL:playlistURL]
-                                     .firstObject;
-                if (weakSelf == nil || segment == nil) {
-                  return;
-                }
-                [weakSelf.firstSegments setObject:segment forKey:url];
-                NSMutableURLRequest *block = [weakSelf requestForURL:segment];
-                [block setValue:FVPByteRange(0, 0) forHTTPHeaderField:@"Range"];
-                [weakSelf send:block];
-              }];
+         [strongSelf.firstSegments setObject:segment forKey:url];
+         if (![segment isEqual:likelySegment]) {
+           [strongSelf askEdgeForSegment:segment];
+         }
        }];
+  [self askEdgeForSegment:likelySegment];
+}
+
+/// Has the CDN's edge fetch a first segment: one byte of each of its first two blocks, then of the
+/// others, see `askForOtherBlocksAfterTask:`. Over half of them have a second block; the edge
+/// refuses the byte of one that is not there.
+- (void)askEdgeForSegment:(NSURL *)segment {
+  for (NSUInteger start = 0; start <= FVPEdgeBlockSize; start += FVPEdgeBlockSize) {
+    NSMutableURLRequest *block = [self requestForURL:segment];
+    [block setValue:FVPByteRange(start, start) forHTTPHeaderField:@"Range"];
+    [self send:block];
+  }
 }
 
 /// The quality that the cache server is going to choose, see `installVariantSelection`.
@@ -774,7 +810,7 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
 }
 
 /// Once `task` had the edge fetch the first block of a segment, its answer says how long that is, and
-/// one byte has the edge fetch each other block too.
+/// one byte has the edge fetch each block after the second too.
 - (void)askForOtherBlocksAfterTask:(NSURLSessionTask *)task {
   NSURLRequest *request = task.originalRequest;
   if ([NSURLProtocol propertyForKey:FVPIsOwnRequestKey inRequest:request] == nil ||
@@ -789,7 +825,7 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
     return;
   }
   [self.lengthsAtEdge setObject:@(length) forKey:request.URL];
-  for (NSInteger start = FVPEdgeBlockSize; start < length; start += FVPEdgeBlockSize) {
+  for (NSInteger start = 2 * FVPEdgeBlockSize; start < length; start += FVPEdgeBlockSize) {
     NSMutableURLRequest *block = [self requestForURL:request.URL];
     [block setValue:FVPByteRange(start, start) forHTTPHeaderField:@"Range"];
     [self send:block];
