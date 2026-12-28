@@ -111,6 +111,7 @@ public final class PlaylistMemoryTest {
   @After
   public void clear() {
     PlaylistMemory.clear();
+    SharedBandwidthMeter.isMeasured = false;
   }
 
   @Test
@@ -207,9 +208,20 @@ public final class PlaylistMemoryTest {
 
   @Test
   public void prefetchesRunTogetherWhileNoVideoPlaysAndOneAtATimeWhileOneDoes() throws Exception {
+    SharedBandwidthMeter.isMeasured = true;
     assertEquals(16, mostPrefetchesOpenAtOnce(20, FAST_NETWORK, () -> false));
     assertEquals(4, mostPrefetchesOpenAtOnce(20, FAST_NETWORK - 1, () -> false));
     assertEquals(1, mostPrefetchesOpenAtOnce(3, FAST_NETWORK, () -> true));
+  }
+
+  // No video was loaded yet after the launch: the speed is the one of the last time.
+  @Test
+  public void prefetchesRunTogetherOnWifiNotSlowLastTimeUntilItIsMeasured() throws Exception {
+    long quarterOfLastSpeed = 10_000_000;
+    long media3Start = 3_200_000;
+
+    assertEquals(16, mostPrefetchesOpenAtOnce(20, quarterOfLastSpeed, () -> false));
+    assertEquals(4, mostPrefetchesOpenAtOnce(20, media3Start, () -> false));
   }
 
   @Test

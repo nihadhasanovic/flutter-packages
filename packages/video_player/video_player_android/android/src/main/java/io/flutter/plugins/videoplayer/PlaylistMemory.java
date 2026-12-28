@@ -90,7 +90,7 @@ final class PlaylistMemory {
     try {
       if (videoPlaying.getAsBoolean()) {
         taken = SLOTS;
-      } else if (bitrateEstimate < NetworkPriority.FAST_NETWORK_BPS) {
+      } else if (!SharedBandwidthMeter.takesManySmallFiles(bitrateEstimate)) {
         taken = SLOTS / SLOW_NETWORK_SLOTS;
       } else {
         taken = 1;

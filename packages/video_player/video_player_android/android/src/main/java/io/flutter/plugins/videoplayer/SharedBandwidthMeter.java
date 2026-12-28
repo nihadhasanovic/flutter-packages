@@ -91,6 +91,16 @@ final class SharedBandwidthMeter {
         * (isSlow ? SLOW_START_FRACTION : ExactHlsSegmentDownloader.BANDWIDTH_FRACTION);
   }
 
+  /**
+   * Whether many small files may be asked for at once at the meter's estimate {@code estimateBps}:
+   * on a fast network, and on Wi-Fi that was not slow last time until this one is measured. A
+   * launch whose first videos are in the cache measures none before the first video of a profile's
+   * grid is opened.
+   */
+  static boolean takesManySmallFiles(long estimateBps) {
+    return estimateBps >= (isMeasured ? NetworkPriority.FAST_NETWORK_BPS : MIN_START_BPS);
+  }
+
   /** Tells {@link #isMeasured} from the samples since the type of network changed. */
   @VisibleForTesting
   static final class MeasurementCounter {
