@@ -317,7 +317,7 @@ final class ExactHlsSegmentDownloader implements Downloader {
 
   /**
    * Chooses which variant to cache: the index of the highest-bitrate entry of {@code bitrates}
-   * with {@code bitrate <= estimateBps * BANDWIDTH_FRACTION}, falling back to the lowest-bitrate
+   * within {@link SharedBandwidthMeter#startBudgetBps}, falling back to the lowest-bitrate
    * entry when none fits (or the estimate is unknown). Entries with an unknown bitrate
    * ({@code <= 0}) are only chosen when no entry has a known bitrate (then index 0). Returns -1
    * for an empty array.
@@ -327,7 +327,7 @@ final class ExactHlsSegmentDownloader implements Downloader {
     if (bitrates.length == 0) {
       return -1;
     }
-    double budget = estimateBps * BANDWIDTH_FRACTION;
+    double budget = SharedBandwidthMeter.startBudgetBps(estimateBps);
     int bestFit = -1;
     int lowest = -1;
     for (int i = 0; i < bitrates.length; i++) {

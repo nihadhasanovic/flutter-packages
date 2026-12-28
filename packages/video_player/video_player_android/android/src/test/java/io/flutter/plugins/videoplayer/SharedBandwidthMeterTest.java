@@ -5,7 +5,9 @@
 package io.flutter.plugins.videoplayer;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertTrue;
 import static org.robolectric.Shadows.shadowOf;
 
 import android.content.Context;
@@ -18,6 +20,7 @@ import androidx.media3.common.C;
 import androidx.media3.common.util.NetworkTypeObserver;
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 import java.time.Duration;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -38,6 +41,12 @@ public final class SharedBandwidthMeterTest {
         context.getSharedPreferences(SharedBandwidthMeter.PREFERENCES, Context.MODE_PRIVATE);
     preferences.edit().clear().commit();
     NetworkTypeObserver.resetForTests();
+    SharedBandwidthMeter.isMeasured = false;
+  }
+
+  @After
+  public void tearDown() {
+    SharedBandwidthMeter.isMeasured = false;
   }
 
   private static long startOn(int networkType, DefaultBandwidthMeter.Builder builder) {
@@ -121,6 +130,41 @@ public final class SharedBandwidthMeterTest {
     keep(40_000_000);
 
     assertEquals(10_000_000, ExactHlsSegmentDownloader.bitrateEstimate(context));
+  }
+
+  @Test
+  public void aVideoStartsInALowerQuality_onlyOnAMeasuredSlowNetwork() {
+    assertEquals(4_250_000, SharedBandwidthMeter.startBudgetBps(5_000_000), 1);
+
+    SharedBandwidthMeter.isMeasured = true;
+    assertEquals(1_500_000, SharedBandwidthMeter.startBudgetBps(5_000_000), 1);
+    assertEquals(
+        SharedBandwidthMeter.SLOW_NETWORK_BPS * 0.85,
+        SharedBandwidthMeter.startBudgetBps(SharedBandwidthMeter.SLOW_NETWORK_BPS),
+        1);
+  }
+
+  @Test
+  public void aNetworkIsMeasured_afterTwoLoadsOfEnoughBytes_andAnotherOneIsNot()
+      throws InterruptedException {
+    connect(ConnectivityManager.TYPE_WIFI);
+    SharedBandwidthMeter.MeasurementCounter counter =
+        new SharedBandwidthMeter.MeasurementCounter(context);
+    long enough = SharedBandwidthMeter.MeasurementCounter.MEASURED_BYTES;
+    counter.count(0, 0, 3_200_000);
+
+    counter.count(50, enough, 5_000_000);
+    assertFalse(SharedBandwidthMeter.isMeasured);
+    counter.count(50, 2_000, 5_000_000);
+    assertTrue(SharedBandwidthMeter.isMeasured);
+
+    NetworkTypeObserver.resetForTests();
+    connect(ConnectivityManager.TYPE_MOBILE);
+    counter.count(0, enough, 1_000_000);
+    assertFalse(SharedBandwidthMeter.isMeasured);
+    counter.count(50, 2_000, 1_000_000);
+    counter.count(50, 2_000, 1_000_000);
+    assertFalse(SharedBandwidthMeter.isMeasured);
   }
 
   private long keptSpeed() {

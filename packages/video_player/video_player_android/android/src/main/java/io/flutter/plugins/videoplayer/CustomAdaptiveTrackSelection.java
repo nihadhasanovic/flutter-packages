@@ -16,6 +16,7 @@ import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @UnstableApi
 public class CustomAdaptiveTrackSelection extends AdaptiveTrackSelection {
@@ -29,16 +30,24 @@ public class CustomAdaptiveTrackSelection extends AdaptiveTrackSelection {
 
     private long currentChunkIndex = 1;
 
+    private final BandwidthMeter bandwidthMeter;
+    // Whether a segment after the video's first was asked for, by a selection of this video.
+    private final AtomicBoolean isPastStart;
+
     public CustomAdaptiveTrackSelection(TrackGroup group, int[] tracks, BandwidthMeter bandwidthMeter, String assetUrl, CacheDataSourceFactory cacheDataSourceFactory, VideoPlayerLoggerOptions loggerOptions) {
         super(group, tracks, bandwidthMeter);
+        this.bandwidthMeter = bandwidthMeter;
+        this.isPastStart = new AtomicBoolean();
         this.assetUrl = assetUrl;
         this.videoId = CachedSegmentIndex.videoIdFromAssetUrl(assetUrl);
         this.cacheDataSourceFactory = cacheDataSourceFactory;
         this.customLogger = new CustomLogger(TAG, loggerOptions.enableAdaptiveTrackSelectionLogs);
     }
 
-    protected CustomAdaptiveTrackSelection(TrackGroup group, int[] tracks, int type, BandwidthMeter bandwidthMeter, long minDurationForQualityIncreaseMs, long maxDurationForQualityDecreaseMs, long minDurationToRetainAfterDiscardMs, int maxWidthToDiscard, int maxHeightToDiscard, float bandwidthFraction, float bufferedFractionToLiveEdgeForQualityIncrease, List<AdaptationCheckpoint> adaptationCheckpoints, Clock clock, String assetUrl, CacheDataSourceFactory cacheDataSourceFactory, VideoPlayerLoggerOptions loggerOptions) {
+    protected CustomAdaptiveTrackSelection(TrackGroup group, int[] tracks, int type, BandwidthMeter bandwidthMeter, long minDurationForQualityIncreaseMs, long maxDurationForQualityDecreaseMs, long minDurationToRetainAfterDiscardMs, int maxWidthToDiscard, int maxHeightToDiscard, float bandwidthFraction, float bufferedFractionToLiveEdgeForQualityIncrease, List<AdaptationCheckpoint> adaptationCheckpoints, Clock clock, String assetUrl, CacheDataSourceFactory cacheDataSourceFactory, VideoPlayerLoggerOptions loggerOptions, AtomicBoolean isPastStart) {
         super(group, tracks, type, bandwidthMeter, minDurationForQualityIncreaseMs, maxDurationForQualityDecreaseMs, minDurationToRetainAfterDiscardMs, maxWidthToDiscard, maxHeightToDiscard, bandwidthFraction, bufferedFractionToLiveEdgeForQualityIncrease, adaptationCheckpoints, clock);
+        this.bandwidthMeter = bandwidthMeter;
+        this.isPastStart = isPastStart;
         this.assetUrl = assetUrl;
         this.videoId = CachedSegmentIndex.videoIdFromAssetUrl(assetUrl);
         this.cacheDataSourceFactory = cacheDataSourceFactory;
@@ -58,6 +67,7 @@ public class CustomAdaptiveTrackSelection extends AdaptiveTrackSelection {
         // whether that segment is already cached for a candidate format.
         if (!queue.isEmpty()) {
             currentChunkIndex = queue.get(queue.size() - 1).getNextChunkIndex();
+            isPastStart.set(true);
         } else {
             currentChunkIndex = 1;
         }
@@ -103,6 +113,11 @@ public class CustomAdaptiveTrackSelection extends AdaptiveTrackSelection {
             }
         } catch (Exception e) {
             customLogger.logE("Error checking cache metadata: " + e.getMessage(), e);
+        }
+
+        if (!isPastStart.get()
+                && trackBitrate > SharedBandwidthMeter.startBudgetBps(bandwidthMeter.getBitrateEstimate())) {
+            return false;
         }
 
         // AdaptiveTrackSelection already falls back to the lowest-bitrate format when no format
