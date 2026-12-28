@@ -15,6 +15,7 @@ import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
 import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.common.util.Util;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.cache.CacheDataSink;
@@ -558,7 +559,10 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
     if (poolSetup == null) return;
     launch.playlistsCached.thenRun(
         () ->
-            mainThreadHandler.post(
+            // At once if they are there as the plugin attaches, as they are when the video was
+            // loaded before: a post waits ~200 ms behind the start of the app's Dart code.
+            Util.postOrRun(
+                mainThreadHandler,
                 () -> {
                   if (feedPlayerPool != null) feedPlayerPool.loadAtLaunch(launch.uri, poolSetup);
                 }));
