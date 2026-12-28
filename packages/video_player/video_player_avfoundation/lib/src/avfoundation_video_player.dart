@@ -16,6 +16,39 @@ VideoPlayerInstanceApi _productionApiProvider(int playerId) {
   return VideoPlayerInstanceApi(messageChannelSuffix: playerId.toString());
 }
 
+/// [VideoPlayerBufferOptions] with what only this implementation can do. Others
+/// ignore it.
+class AVFoundationBufferOptions extends VideoPlayerBufferOptions {
+  /// Creates buffer options for a video that may start low.
+  const AVFoundationBufferOptions({
+    super.minBufferMs,
+    super.maxBufferMs,
+    super.bufferForPlaybackMs,
+    super.bufferForPlaybackAfterRebufferMs,
+    super.minDurationForQualityIncreaseMs,
+    super.maxDurationForQualityDecreaseMs,
+    super.minDurationToRetainAfterDiscardMs,
+    super.maxWidthToDiscard,
+    super.maxHeightToDiscard,
+    super.bandwidthFraction,
+    super.bufferedFractionToLiveEdgeForQualityIncrease,
+    super.preferredForwardBufferDuration,
+    super.canUseNetworkResourcesForLiveStreamingWhilePaused,
+    super.automaticallyWaitsToMinimizeStalling,
+    super.playingMinBufferMs,
+    super.playingMaxBufferMs,
+    required this.startsLowOnSlowConnection,
+  });
+
+  /// Whether, on a slow connection, the video starts with the first segment of
+  /// its lowest quality and goes on in its own.
+  ///
+  /// Only for a video that repeats: it starts again in its own quality, from a
+  /// second round of its playlist that the player keeps to itself. Only for an
+  /// HLS video that is cached (see [VideoPlayerCacheOptions]).
+  final bool startsLowOnSlowConnection;
+}
+
 /// An iOS implementation of [VideoPlayerPlatform] that uses the
 /// Pigeon-generated [VideoPlayerApi].
 class AVFoundationVideoPlayer extends VideoPlayerPlatform {
@@ -123,6 +156,9 @@ class AVFoundationVideoPlayer extends VideoPlayerPlatform {
                       .canUseNetworkResourcesForLiveStreamingWhilePaused,
               automaticallyWaitsToMinimizeStalling:
                   videoPlayerBufferOptions.automaticallyWaitsToMinimizeStalling,
+              startsLowOnSlowConnection:
+                  videoPlayerBufferOptions is AVFoundationBufferOptions &&
+                  videoPlayerBufferOptions.startsLowOnSlowConnection,
             ),
       loggerOptions: LoggerOptionsMessage(
         enableTransferListenerLogs:
@@ -215,13 +251,21 @@ class AVFoundationVideoPlayer extends VideoPlayerPlatform {
     return _api.setMixWithOthers(mixWithOthers);
   }
 
+  /// Pass the [AVFoundationBufferOptions.startsLowOnSlowConnection] of the
+  /// player to come, for the segment it starts with.
   @override
   Future<void> preloadIntoCache(
     String uri, {
     int segmentCount = 3,
     Map<String, String> httpHeaders = const <String, String>{},
+    bool startsLowOnSlowConnection = false,
   }) {
-    return _api.preloadIntoCache(uri, segmentCount, httpHeaders);
+    return _api.preloadIntoCache(
+      uri,
+      segmentCount,
+      httpHeaders,
+      startsLowOnSlowConnection,
+    );
   }
 
   @override

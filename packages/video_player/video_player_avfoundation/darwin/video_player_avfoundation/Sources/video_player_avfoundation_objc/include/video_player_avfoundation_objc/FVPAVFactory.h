@@ -52,6 +52,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSArray<AVAssetTrack *> *)tracksWithMediaType:(AVMediaType)mediaType
     API_DEPRECATED("Use loadTracksWithMediaType:completionHandler: instead", macos(10.7, 15.0),
                    ios(4.0, 18.0));
+
+/// Sets the delegate of the underlying asset's resource loader, which does not keep it alive.
+- (void)setResourceLoaderDelegate:(id<AVAssetResourceLoaderDelegate>)delegate;
 @end
 
 /// Protocol for abstracting access to an AVPlayerItem, to enable unit testing.

@@ -6,6 +6,7 @@
 //
 
 #import "./include/video_player_avfoundation_objc/FVPVideoPlayerCacheManager.h"
+#import "./include/video_player_avfoundation_objc/FVPLowStart.h"
 #import "./include/video_player_avfoundation_objc/FVPVideoPlayerOptions.h"
 #import "./include/video_player_avfoundation_objc/FVPPlaybackMetrics.h"
 
@@ -73,6 +74,20 @@ static NSString *const FVPReceivedBytesAtStartKey = @"FVPReceivedBytesAtStart";
 /// Only this share of the estimated throughput is considered available for one video, to leave
 /// room for estimate errors and for prefetches running in parallel.
 static double const FVPBandwidthFraction = 0.6;
+
+/// On a connection slower than this, in bits per second, a video starts in its lowest quality: the
+/// first segment of a 720p one takes 1.2-1.7 s there, and more below. Of 27,674 downloads measured
+/// on Wi-Fi 0.2% were slower.
+static double const FVPSlowConnection = 8e6;
+
+/// The first download after a start is often measured too slow. Two seldom are.
+static NSInteger const FVPMinSamplesOfSlowConnection = 2;
+
+/// The lowest quality has to be this much smaller for a video to start in it.
+static double const FVPMaxShareOfLowQuality = 0.8;
+
+/// How many videos' lowest qualities are remembered.
+static NSUInteger const FVPMaxLowPlaylists = 1000;
 
 /// The estimate the app went to the background with, for the first videos of the next launch: until
 /// something is measured they load the highest variant, on a slow connection for 10 s and more.
@@ -322,6 +337,19 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
 @property(atomic, copy) NSArray<NSString *> *qualityPlaylistPaths;
 /// The lengths of the segments of which the CDN's edge was asked for every block.
 @property(nonatomic, readonly) NSCache<NSURL *, NSNumber *> *lengthsAtEdge;
+/// The playlist of the lowest quality of each video whose own quality was chosen on a slow
+/// connection, by the video's address.
+@property(nonatomic, readonly) NSCache<NSString *, NSURL *> *lowPlaylists;
+/// The videos that are asked for to start low, by their addresses.
+@property(nonatomic, readonly) NSCache<NSString *, NSNumber *> *videosStartingLow;
+/// The place where a video had the playlist of its lowest quality last, seen from the master
+/// playlist.
+@property(atomic, copy, nullable) NSString *lowPlaylistPath;
+/// Preloads of low starts whose turn has not come. The cache server, which runs prefetches in turn,
+/// does not know of them before their playlists are loaded. Main thread only, as the next one.
+@property(nonatomic, readonly) NSMutableArray<void (^)(FVPVideoPlayerCacheManager *,
+                                                        dispatch_block_t done)> *waitingLowPreloads;
+@property(nonatomic) NSInteger runningLowPreloadCount;
 @property(nonatomic, strong) FVPVideoPlayerOptions *videoPlayerOptions;
 /// Outstanding data-only cache-warming prefetches, keyed by the original asset URL string, so
 /// `cancelPreloadForURL:` can cancel a specific in-flight prefetch. These never back a
@@ -334,6 +362,8 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
   /// Exponentially weighted moving average of upstream throughput, in bits per second. 0 while
   /// unknown. Guarded by _networkLock.
   double _estimatedBitsPerSecond;
+  /// How many downloads the estimate is made of. Guarded by _networkLock.
+  NSInteger _sampleCount;
   /// What all downloads of the cache server received since the app started.
   atomic_llong _receivedBytes;
   /// Guarded by _networkLock.
@@ -359,6 +389,11 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
     _qualityPlaylistPaths = @[ @"720p/{name}_720.m3u8", @"{name}_720.m3u8" ];
     _lengthsAtEdge = [[NSCache alloc] init];
     _lengthsAtEdge.countLimit = FVPMaxLengthsAtEdge;
+    _lowPlaylists = [[NSCache alloc] init];
+    _lowPlaylists.countLimit = FVPMaxLowPlaylists;
+    _videosStartingLow = [[NSCache alloc] init];
+    _videosStartingLow.countLimit = FVPMaxLowPlaylists;
+    _waitingLowPreloads = [NSMutableArray array];
 
     [self startNetworkMonitoring];
 #if TARGET_OS_IOS
@@ -458,6 +493,10 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
                                                        estimatedBitsPerSecond:estimate
                                                                   networkKind:kind];
         id<HLSVariantStream> selected = variantStreams[(NSUInteger)index];
+        [strongSelf rememberLowQualityOf:variantStreams
+                                   below:selected
+                                ofVideo:originalURL
+                                      at:currentURL];
         if (os_log_debug_enabled(FVPVideoPipelineLog())) {
           NSMutableArray<NSString *> *ladder =
               [NSMutableArray arrayWithCapacity:variantStreams.count];
@@ -548,9 +587,11 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
   if ([file.stringByDeletingPathExtension isEqualToString:folderName]) {
     BOOL isLoading = [NSURLProtocol propertyForKey:FVPIsOwnRequestKey inRequest:request] == nil;
     __weak typeof(self) weakSelf = self;
+    BOOL startsLow = isLoading && [self isConnectionSlow] &&
+                     [self.videosStartingLow objectForKey:url.absoluteString] != nil;
     // Not here, which would hold up the request that is about to be sent.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      [weakSelf askForFilesOfVideo:folder isLoading:isLoading];
+      [weakSelf askForFilesOfVideo:folder isLoading:isLoading startsLow:startsLow];
     });
     return;
   }
@@ -562,8 +603,10 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
   // (<name>_720). Anything else says nothing about other videos.
   NSString *name;
   NSString *path;
+  NSURL *videoFolder = folder;
   if (folderName.integerValue > 0 && [folderName hasSuffix:@"p"]) {
-    name = folder.URLByDeletingLastPathComponent.lastPathComponent;
+    videoFolder = folder.URLByDeletingLastPathComponent;
+    name = videoFolder.lastPathComponent;
     path = [folderName stringByAppendingPathComponent:file];
   } else if ([file hasPrefix:[folderName stringByAppendingString:@"_"]]) {
     name = folderName;
@@ -572,32 +615,53 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
     return;
   }
   NSURL *segment = [self firstSegmentOfPlaylist:url];
-  [FVPDownload.shared dropDownloadsAheadOfVideo:name exceptForURL:segment];
   path = [path stringByReplacingOccurrencesOfString:name withString:FVPVideoNamePlaceholder];
+  NSString *video = [[videoFolder URLByAppendingPathComponent:name]
+                        URLByAppendingPathExtension:@"m3u8"]
+                        .absoluteString;
+  // Such a video loads two qualities, and only the low one's first segment.
+  BOOL startsLow = [self.videosStartingLow objectForKey:video] != nil;
+  if (startsLow && [url.absoluteString
+                       isEqualToString:[self.lowPlaylists objectForKey:video].absoluteString]) {
+    self.lowPlaylistPath = path;
+    [FVPDownload.shared beginAhead:[self requestForURL:segment] length:0];
+    return;
+  }
+  if (!startsLow) {
+    [FVPDownload.shared dropDownloadsAheadOfVideo:name exceptForURL:segment];
+  }
   NSArray<NSString *> *knownPaths = self.qualityPlaylistPaths;
   if ([knownPaths[0] isEqualToString:path]) {
     return;
   }
   self.qualityPlaylistPaths = @[ path, knownPaths[0] ];
-  if (![knownPaths containsObject:path]) {
+  if (!startsLow && ![knownPaths containsObject:path]) {
     [FVPDownload.shared beginAhead:[self requestForURL:segment] length:0];
   }
 }
 
 /// Asks for the playlist of a quality and the first segment of the video in `folder`: begins their
-/// downloads if the library loads the video (`isLoading`), or else has the CDN's edge fetch them.
-- (void)askForFilesOfVideo:(NSURL *)folder isLoading:(BOOL)isLoading {
+/// downloads if the library loads the video (`isLoading`), or else has the CDN's edge fetch them. A
+/// video that starts low needs the first segment of its lowest quality instead.
+- (void)askForFilesOfVideo:(NSURL *)folder isLoading:(BOOL)isLoading startsLow:(BOOL)startsLow {
+  NSString *lowPath = startsLow ? self.lowPlaylistPath : nil;
+  if (lowPath != nil) {
+    NSURL *lowPlaylistURL = [self playlistAtPath:lowPath ofVideo:folder];
+    [FVPDownload.shared beginAhead:[self requestForURL:lowPlaylistURL] length:0];
+    [FVPDownload.shared
+        beginAhead:[self requestForURL:[self firstSegmentOfPlaylist:lowPlaylistURL]]
+            length:0];
+  }
   for (NSString *path in self.qualityPlaylistPaths) {
-    NSURL *playlistURL = [folder
-        URLByAppendingPathComponent:
-            [path stringByReplacingOccurrencesOfString:FVPVideoNamePlaceholder
-                                            withString:folder.lastPathComponent]];
+    NSURL *playlistURL = [self playlistAtPath:path ofVideo:folder];
     NSMutableURLRequest *playlist = [self requestForURL:playlistURL];
     NSMutableURLRequest *segment = [self requestForURL:[self firstSegmentOfPlaylist:playlistURL]];
     if (isLoading) {
       NSNumber *length = [self.lengthsAtEdge objectForKey:segment.URL];
       [FVPDownload.shared beginAhead:playlist length:0];
-      [FVPDownload.shared beginAhead:segment length:length.unsignedIntegerValue];
+      if (!startsLow) {
+        [FVPDownload.shared beginAhead:segment length:length.unsignedIntegerValue];
+      }
     } else {
       [self send:playlist];
       [segment setValue:FVPByteRange(0, 0) forHTTPHeaderField:@"Range"];
@@ -627,6 +691,14 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
     [block setValue:FVPByteRange(start, start) forHTTPHeaderField:@"Range"];
     [self send:block];
   }
+}
+
+- (NSURL *)playlistAtPath:(NSString *)path ofVideo:(NSURL *)folder {
+  return [folder
+      URLByAppendingPathComponent:[path
+                                      stringByReplacingOccurrencesOfString:FVPVideoNamePlaceholder
+                                                                withString:folder
+                                                                               .lastPathComponent]];
 }
 
 - (NSURL *)firstSegmentOfPlaylist:(NSURL *)url {
@@ -697,6 +769,7 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
   os_unfair_lock_lock(&_networkLock);
   _estimatedBitsPerSecond =
       _estimatedBitsPerSecond <= 0 ? sample : 0.7 * _estimatedBitsPerSecond + 0.3 * sample;
+  _sampleCount++;
   double estimate = _estimatedBitsPerSecond;
   os_unfair_lock_unlock(&_networkLock);
   os_log_debug(FVPVideoPipelineLog(), "bw sample=%.0f est=%.0f", sample, estimate);
@@ -714,6 +787,14 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
   *estimate = _estimatedBitsPerSecond;
   *kind = _networkKind;
   os_unfair_lock_unlock(&_networkLock);
+}
+
+- (BOOL)isConnectionSlow {
+  os_unfair_lock_lock(&_networkLock);
+  BOOL isSlow = _sampleCount >= FVPMinSamplesOfSlowConnection &&
+                _estimatedBitsPerSecond < FVPSlowConnection;
+  os_unfair_lock_unlock(&_networkLock);
+  return isSlow;
 }
 
 - (void)saveEstimate {
@@ -765,6 +846,9 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
               ? [FVPVideoPlayerCacheManager savedEstimateForNetworkKind:kind]
               : 0;
       strongSelf->_isFirstNetwork = NO;
+      // A saved estimate comes from a whole session.
+      strongSelf->_sampleCount =
+          strongSelf->_estimatedBitsPerSecond > 0 ? FVPMinSamplesOfSlowConnection : 0;
     }
     os_unfair_lock_unlock(&strongSelf->_networkLock);
     // Cellular paths report updates every few seconds without a change of kind.
@@ -790,6 +874,109 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
     os_log_debug(FVPVideoPipelineLog(), "purged cache for variant policy %ld",
                  (long)FVPVariantPolicyVersion);
   });
+}
+
+#pragma mark - Low start
+
+/// Called as a video gets its own quality, `selected`, which it then keeps for as long as it is
+/// cached. One that got it on a fast connection has a first segment by then, or gets it soon.
+- (void)rememberLowQualityOf:(NSArray<id<HLSVariantStream>> *)streams
+                       below:(id<HLSVariantStream>)selected
+                     ofVideo:(NSURL *)url
+                          at:(NSURL *)masterURL {
+  if (![self isConnectionSlow]) {
+    return;
+  }
+  id<HLSVariantStream> lowest = selected;
+  for (id<HLSVariantStream> stream in streams) {
+    if (stream.bandwidth < lowest.bandwidth) {
+      lowest = stream;
+    }
+  }
+  if (lowest.URI != nil &&
+      lowest.bandwidth < (double)selected.bandwidth * FVPMaxShareOfLowQuality) {
+    [self.lowPlaylists setObject:[NSURL URLWithString:lowest.URI relativeToURL:masterURL].absoluteURL
+                          forKey:url.absoluteString];
+  }
+}
+
+- (nullable FVPLowStart *)lowStartForURL:(NSURL *)url resolvedURL:(NSURL *)resolvedURL {
+  if ([resolvedURL isEqual:url] || ![url.pathExtension isEqualToString:@"m3u8"] ||
+      ![self isConnectionSlow]) {
+    return nil;
+  }
+  return [[FVPLowStart alloc]
+      initWithVideoURL:url
+           resolvedURL:resolvedURL
+                loader:^(void (^completion)(NSString *_Nullable)) {
+                  [self loadLowStartOfURL:url
+                               completion:^(NSString *playlist, NSURL *lowPlaylistURL) {
+                                 completion(playlist);
+                               }];
+                }];
+}
+
+/// Loads the playlists of `url` through the cache server, which keeps them, and makes the one of its
+/// low start. Answers with nil if it has none.
+- (void)loadLowStartOfURL:(NSURL *)url
+               completion:(void (^)(NSString *_Nullable playlist,
+                                    NSURL *_Nullable lowPlaylistURL))completion {
+  [self.videosStartingLow setObject:@YES forKey:url.absoluteString];
+  NSURL *masterURL = [SJMediaCacheServer.shared proxyURLFromURL:url];
+  [self loadTextAtURL:masterURL
+           completion:^(NSString *master) {
+             // Known since the server chose the video's own quality, for this answer at the latest.
+             NSURL *lowPlaylistURL = [self.lowPlaylists objectForKey:url.absoluteString];
+             NSURL *ownURL = [FVPLowStart qualityPlaylistURLInMasterPlaylist:master ?: @""
+                                                                       atURL:masterURL];
+             if (lowPlaylistURL == nil || ownURL == nil) {
+               completion(nil, nil);
+               return;
+             }
+             NSURL *lowURL = [SJMediaCacheServer.shared proxyURLFromURL:lowPlaylistURL];
+             __block NSString *lowText;
+             __block NSString *ownText;
+             dispatch_group_t loading = dispatch_group_create();
+             dispatch_group_enter(loading);
+             [self loadTextAtURL:lowURL
+                      completion:^(NSString *text) {
+                        lowText = text;
+                        dispatch_group_leave(loading);
+                      }];
+             dispatch_group_enter(loading);
+             [self loadTextAtURL:ownURL
+                      completion:^(NSString *text) {
+                        ownText = text;
+                        dispatch_group_leave(loading);
+                      }];
+             dispatch_group_notify(
+                 loading, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                   NSString *playlist = [FVPLowStart playlistWithLowPlaylist:lowText ?: @""
+                                                                       atURL:lowURL
+                                                                    playlist:ownText ?: @""
+                                                                       atURL:ownURL];
+                   os_log_debug(FVPVideoPipelineLog(), "low start file=%{public}@ low=%{public}@ ok=%d",
+                                url.lastPathComponent, lowPlaylistURL.lastPathComponent,
+                                playlist != nil);
+                   completion(playlist, playlist != nil ? lowPlaylistURL : nil);
+                 });
+           }];
+}
+
+- (void)loadTextAtURL:(NSURL *)url completion:(void (^)(NSString *_Nullable text))completion {
+  static NSURLSession *session;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    // The answers are stored by the cache server.
+    session = [NSURLSession
+        sessionWithConfiguration:NSURLSessionConfiguration.ephemeralSessionConfiguration];
+  });
+  [[session dataTaskWithURL:url
+          completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            completion(error == nil ? [[NSString alloc] initWithData:data
+                                                            encoding:NSUTF8StringEncoding]
+                                    : nil);
+          }] resume];
 }
 
 #pragma mark - Cache
@@ -841,6 +1028,7 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
 - (void)preloadURL:(NSString *)uri
        segmentCount:(NSInteger)segmentCount
         httpHeaders:(NSDictionary<NSString *, NSString *> *)httpHeaders
+          startsLow:(BOOL)startsLow
          completion:(void (^)(NSError *_Nullable))completion {
   NSURL *assetURL = [NSURL URLWithString:uri];
   if (!self.videoPlayerOptions.enableCache || !FVPURLIsCacheableRemoteResource(assetURL)) {
@@ -869,6 +1057,63 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
   }
 
   FVPCancelPrefetchTask(self.prefetchTasksByURL[uri]);
+  if (!startsLow || httpHeaders.count > 0 || ![assetURL.pathExtension isEqualToString:@"m3u8"] ||
+      ![self isConnectionSlow]) {
+    [self prefetchURL:assetURL forPreloadOf:uri segmentCount:segmentCount completion:completion];
+    return;
+  }
+  // Stands for the prefetch, and is canceled in its place, until the playlists say what to fetch.
+  id<MCSPrefetchTask> pending = (id)[[NSOperation alloc] init];
+  self.prefetchTasksByURL[uri] = pending;
+  [self.waitingLowPreloads addObject:^(FVPVideoPlayerCacheManager *manager,
+                                       dispatch_block_t done) {
+    void (^finish)(NSError *) = ^(NSError *error) {
+      completion(error);
+      done();
+    };
+    NSError *canceled = [NSError errorWithDomain:NSCocoaErrorDomain
+                                            code:NSUserCancelledError
+                                        userInfo:nil];
+    if (manager.prefetchTasksByURL[uri] != pending) {
+      finish(canceled);
+      return;
+    }
+    [manager loadLowStartOfURL:assetURL
+                    completion:^(NSString *playlist, NSURL *lowPlaylistURL) {
+                      dispatch_async(dispatch_get_main_queue(), ^{
+                        if (manager.prefetchTasksByURL[uri] != pending) {
+                          finish(canceled);
+                          return;
+                        }
+                        [manager prefetchURL:lowPlaylistURL ?: assetURL
+                                forPreloadOf:uri
+                                segmentCount:lowPlaylistURL != nil ? 1 : segmentCount
+                                  completion:finish];
+                      });
+                    }];
+  }];
+  [self runWaitingLowPreloads];
+}
+
+- (void)runWaitingLowPreloads {
+  while (self.waitingLowPreloads.count > 0 &&
+         self.runningLowPreloadCount < FVPMaxConcurrentPrefetchCount) {
+    void (^preload)(FVPVideoPlayerCacheManager *, dispatch_block_t) =
+        self.waitingLowPreloads.firstObject;
+    [self.waitingLowPreloads removeObjectAtIndex:0];
+    self.runningLowPreloadCount++;
+    preload(self, ^{
+      self.runningLowPreloadCount--;
+      [self runWaitingLowPreloads];
+    });
+  }
+}
+
+/// Fetches the first segments of `assetURL`, until `cancelPreloadForURL:` for `uri`.
+- (void)prefetchURL:(NSURL *)assetURL
+       forPreloadOf:(NSString *)uri
+       segmentCount:(NSInteger)segmentCount
+         completion:(void (^)(NSError *_Nullable))completion {
   __weak typeof(self) weakSelf = self;
   CFTimeInterval start = CACurrentMediaTime();
   NSString *file = assetURL.lastPathComponent;

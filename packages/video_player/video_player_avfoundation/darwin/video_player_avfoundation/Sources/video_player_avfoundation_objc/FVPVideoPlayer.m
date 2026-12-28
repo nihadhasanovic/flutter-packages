@@ -132,6 +132,8 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
   NSUInteger _startGeneration;
   // Seeks that have not ended yet.
   NSUInteger _seekCount;
+  // Tells the end of the first round of a video that started low.
+  id _firstRoundObserver;
 }
 
 - (instancetype)initWithPlayerItem:(NSObject<FVPAVPlayerItem> *)item
@@ -248,6 +250,9 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
     // If dispose was never called for some reason, remove observers to prevent crashes.
     FVPRemoveKeyValueObservers(self, FVPGetPlayerItemObservations(), _player.currentItem);
     FVPRemoveKeyValueObservers(self, FVPGetPlayerObservations(), _player);
+    if (_firstRoundObserver != nil) {
+      [_player removeTimeObserver:_firstRoundObserver];
+    }
   }
 }
 
@@ -264,6 +269,9 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
     FVPRemoveKeyValueObservers(self, FVPGetPlayerObservations(), self.player);
   }
 
+  if (_firstRoundObserver != nil) {
+    [_player removeTimeObserver:_firstRoundObserver];
+  }
   [self.player replaceCurrentItemWithPlayerItem:nil];
 
   if (_onDisposed) {
@@ -315,7 +323,8 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
     return;
   }
   NSURL *cachedURL = ((AVURLAsset *)cachedItem.asset).URL;
-  NSURL *internetURL = [FVPVideoPlayerCacheManager internetURLForResolvedURL:cachedURL];
+  NSURL *internetURL =
+      _lowStart.videoURL ?: [FVPVideoPlayerCacheManager internetURLForResolvedURL:cachedURL];
   if ([internetURL isEqual:cachedURL]) {
     return;
   }
@@ -328,10 +337,11 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
   AVPlayerItemVideoOutput *videoOutput = _pixelBufferSource.videoOutput;
   [cachedItem removeOutput:videoOutput];
   [item addOutput:videoOutput];
-  [item seekToTime:_player.currentTime
+  [item seekToTime:self.positionInRound
         toleranceBefore:kCMTimeZero
          toleranceAfter:kCMTimeZero
       completionHandler:nil];
+  _lowStart = nil;
   [_player replaceCurrentItemWithPlayerItem:item];
   [self registerListenersForPlayerItem:item];
   [self applyForwardBufferForCurrentRole];
@@ -370,7 +380,12 @@ static NSDictionary<NSString *, NSValue *> *FVPGetPlayerItemObservations(void) {
 - (void)itemDidPlayToEndTime:(NSNotification *)notification {
   if (_isLooping) {
     AVPlayerItem *p = [notification object];
-    [p seekToTime:kCMTimeZero completionHandler:nil];
+    if (_lowStart.videoDuration > 0) {
+      // The first round is not shown again.
+      [self seekToPositionInSecondRound:kCMTimeZero completionHandler:nil];
+    } else {
+      [p seekToTime:kCMTimeZero completionHandler:nil];
+    }
   } else {
     [self.eventListener videoPlayerDidComplete];
   }
@@ -443,6 +458,12 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
     NSMutableArray<NSArray<NSNumber *> *> *values = [[NSMutableArray alloc] init];
     for (NSValue *rangeValue in [object loadedTimeRanges]) {
       CMTimeRange range = [rangeValue CMTimeRangeValue];
+      if (_lowStart != nil) {
+        range = [self rangeInRound:range];
+        if (CMTIMERANGE_IS_EMPTY(range)) {
+          continue;
+        }
+      }
       [values addObject:@[
         @(FVPCMTimeToMillis(range.start)),
         @(FVPCMTimeToMillis(range.duration)),
@@ -658,8 +679,90 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
 
   _isInitialized = YES;
   [self applyForwardBufferForCurrentRole];
+  [self observeEndOfFirstRound];
   [self.eventListener videoPlayerDidInitializeWithDuration:self.duration
                                                       size:currentItem.presentationSize];
+}
+
+#pragma mark - Low start
+
+/// The length of the video if it started low, so that the item holds it twice. Else 0.
+- (CMTime)lowStartDuration {
+  // As exact as the lengths in a playlist.
+  return CMTimeMakeWithSeconds(_lowStart.videoDuration, USEC_PER_SEC);
+}
+
+/// Where the round that plays starts in the item.
+- (CMTime)roundStart {
+  if (_lowStart.videoDuration == 0) {
+    return kCMTimeZero;
+  }
+  // Nil, and so in the first round, until the item is ready.
+  NSTimeInterval date = _player.currentItem.currentDate.timeIntervalSinceReferenceDate;
+  return date > FVPSecondRoundDate / 2
+             ? CMTimeSubtract(_player.currentTime,
+                              CMTimeMakeWithSeconds(date - FVPSecondRoundDate, USEC_PER_SEC))
+             : kCMTimeZero;
+}
+
+- (CMTime)positionInRound {
+  if (_lowStart.videoDuration == 0) {
+    return _player.currentTime;
+  }
+  // The first round can go on past the video's end, with what is left of its sound.
+  return CMTimeMinimum(CMTimeSubtract(_player.currentTime, self.roundStart), self.lowStartDuration);
+}
+
+/// The part of `range`, of the item, that lies in the round that plays, seen from its start.
+- (CMTimeRange)rangeInRound:(CMTimeRange)range {
+  if (_lowStart.videoDuration == 0) {
+    return range;
+  }
+  CMTime roundStart = self.roundStart;
+  range = CMTimeRangeGetIntersection(range, CMTimeRangeMake(roundStart, self.lowStartDuration));
+  return CMTimeRangeMake(CMTimeSubtract(range.start, roundStart), range.duration);
+}
+
+/// Whether a viewer who is at the current time finds `position` of the video in the second round
+/// only. A video that is past its low part and goes back there would be soft again. Except back to
+/// its start while it is paused, as a feed does with one swiped away: it starts anew.
+- (BOOL)isInSecondRoundOnly:(CMTime)position {
+  NSTimeInterval lowDuration = _lowStart.lowDuration;
+  return CMTimeGetSeconds(position) < lowDuration &&
+         CMTimeGetSeconds(_player.currentTime) >= lowDuration &&
+         CMTimeCompare(self.roundStart, kCMTimeZero) == 0 &&
+         (_isPlaying || CMTimeCompare(position, kCMTimeZero) > 0);
+}
+
+- (void)seekToPositionInSecondRound:(CMTime)position
+                  completionHandler:(void (^_Nullable)(BOOL))completionHandler {
+  [_player.currentItem
+             seekToDate:[NSDate dateWithTimeIntervalSinceReferenceDate:FVPSecondRoundDate +
+                                                                       CMTimeGetSeconds(position)]
+      completionHandler:completionHandler];
+}
+
+- (void)observeEndOfFirstRound {
+  if (_lowStart.videoDuration == 0) {
+    return;
+  }
+  __weak typeof(self) weakSelf = self;
+  _firstRoundObserver =
+      [_player addBoundaryTimeObserverForTimes:@[ [NSValue valueWithCMTime:self.lowStartDuration] ]
+                                         queue:dispatch_get_main_queue()
+                                    usingBlock:^{
+                                      [weakSelf videoDidEndInFirstRound];
+                                    }];
+}
+
+/// Repeats the video at its end, as every other. By itself the item would play what is left of the
+/// sound first, under a picture that stands still.
+- (void)videoDidEndInFirstRound {
+  // A second round that is still to load is not loaded sooner by a seek.
+  if (_isLooping && _lowStart != nil && CMTimeCompare(self.roundStart, kCMTimeZero) == 0 &&
+      self.secondsLoadedAhead > 1) {
+    [self seekToPositionInSecondRound:kCMTimeZero completionHandler:nil];
+  }
 }
 
 #pragma mark - FVPVideoPlayerInstanceApi
@@ -748,7 +851,7 @@ static const NSTimeInterval FVPStalledForwardBufferDuration = 2;
 }
 
 - (nullable NSNumber *)position:(FlutterError *_Nullable *_Nonnull)error {
-  return @(FVPCMTimeToMillis([_player currentTime]));
+  return @(FVPCMTimeToMillis(self.positionInRound));
 }
 
 - (void)seekTo:(NSInteger)position completion:(void (^)(FlutterError *_Nullable))completion {
@@ -757,7 +860,7 @@ static const NSTimeInterval FVPStalledForwardBufferDuration = 2;
   // seek still goes through the player's command queue, and the play and
   // video output setup that follow wait behind it, which blocked the main
   // thread for 30-70 ms while the swiped-to page was settling.
-  if (!_isPlaying && FVPCMTimeToMillis([_player currentTime]) == position) {
+  if (!_isPlaying && FVPCMTimeToMillis(self.positionInRound) == position) {
     if (completion) {
       dispatch_async(dispatch_get_main_queue(), ^{
         completion(nil);
@@ -767,26 +870,42 @@ static const NSTimeInterval FVPStalledForwardBufferDuration = 2;
   }
   CMTime targetCMTime = CMTimeMake(position, 1000);
   CMTimeValue duration = _player.currentItem.asset.duration.value;
+  BOOL isInSecondRoundOnly = NO;
+  if (_lowStart != nil) {
+    isInSecondRoundOnly = [self isInSecondRoundOnly:targetCMTime];
+    targetCMTime = CMTimeAdd(self.roundStart, targetCMTime);
+    duration = self.duration;
+  }
   // Without adding tolerance when seeking to duration,
   // seekToTime will never complete, and this call will hang.
   // see issue https://github.com/flutter/flutter/issues/124475.
   CMTime tolerance = position == duration ? CMTimeMake(1, 1000) : kCMTimeZero;
+  void (^completionHandler)(BOOL) = ^(BOOL completed) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self->_seekCount--;
+      if (completion) {
+        completion(nil);
+      }
+    });
+  };
   _seekCount++;
+  if (isInSecondRoundOnly) {
+    [self seekToPositionInSecondRound:targetCMTime completionHandler:completionHandler];
+    return;
+  }
   [_player seekToTime:targetCMTime
         toleranceBefore:tolerance
          toleranceAfter:tolerance
-      completionHandler:^(BOOL completed) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-          self->_seekCount--;
-          if (completion) {
-            completion(nil);
-          }
-        });
-      }];
+      completionHandler:completionHandler];
 }
 
 - (void)setLooping:(BOOL)looping error:(FlutterError *_Nullable *_Nonnull)error {
   _isLooping = looping;
+  if (_lowStart.videoDuration > 0) {
+    // Such a video is said to repeat. One that does not after all ends with the round that plays.
+    _player.currentItem.forwardPlaybackEndTime =
+        looping ? kCMTimeInvalid : CMTimeAdd(self.roundStart, self.lowStartDuration);
+  }
 }
 
 - (void)setVolume:(double)volume error:(FlutterError *_Nullable *_Nonnull)error {
@@ -1011,7 +1130,8 @@ static const NSTimeInterval FVPStalledForwardBufferDuration = 2;
   // Note: https://openradar.appspot.com/radar?id=4968600712511488
   // `[AVPlayerItem duration]` can be `kCMTimeIndefinite`,
   // use `[[AVPlayerItem asset] duration]` instead.
-  return FVPCMTimeToMillis([[[_player currentItem] asset] duration]);
+  return FVPCMTimeToMillis(_lowStart.videoDuration > 0 ? self.lowStartDuration
+                                                       : _player.currentItem.asset.duration);
 }
 
 @end

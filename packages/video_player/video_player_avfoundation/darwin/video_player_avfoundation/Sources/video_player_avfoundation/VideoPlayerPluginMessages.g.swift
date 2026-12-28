@@ -329,6 +329,7 @@ struct BufferOptionsMessage: Hashable, CustomStringConvertible {
   var preferredForwardBufferDuration: Int64
   var canUseNetworkResourcesForLiveStreamingWhilePaused: Bool
   var automaticallyWaitsToMinimizeStalling: Bool
+  var startsLowOnSlowConnection: Bool
 
 
   // swift-format-ignore: AlwaysUseLowerCamelCase
@@ -336,11 +337,13 @@ struct BufferOptionsMessage: Hashable, CustomStringConvertible {
     let preferredForwardBufferDuration = pigeonVar_list[0] as! Int64
     let canUseNetworkResourcesForLiveStreamingWhilePaused = pigeonVar_list[1] as! Bool
     let automaticallyWaitsToMinimizeStalling = pigeonVar_list[2] as! Bool
+    let startsLowOnSlowConnection = pigeonVar_list[3] as! Bool
 
     return BufferOptionsMessage(
       preferredForwardBufferDuration: preferredForwardBufferDuration,
       canUseNetworkResourcesForLiveStreamingWhilePaused: canUseNetworkResourcesForLiveStreamingWhilePaused,
-      automaticallyWaitsToMinimizeStalling: automaticallyWaitsToMinimizeStalling
+      automaticallyWaitsToMinimizeStalling: automaticallyWaitsToMinimizeStalling,
+      startsLowOnSlowConnection: startsLowOnSlowConnection
     )
   }
   func toList() -> [Any?] {
@@ -348,13 +351,14 @@ struct BufferOptionsMessage: Hashable, CustomStringConvertible {
       preferredForwardBufferDuration,
       canUseNetworkResourcesForLiveStreamingWhilePaused,
       automaticallyWaitsToMinimizeStalling,
+      startsLowOnSlowConnection,
     ]
   }
   static func == (lhs: BufferOptionsMessage, rhs: BufferOptionsMessage) -> Bool {
     if Swift.type(of: lhs) != Swift.type(of: rhs) {
       return false
     }
-    return VideoPlayerPluginMessagesPigeonInternal.deepEquals(lhs.preferredForwardBufferDuration, rhs.preferredForwardBufferDuration) && VideoPlayerPluginMessagesPigeonInternal.deepEquals(lhs.canUseNetworkResourcesForLiveStreamingWhilePaused, rhs.canUseNetworkResourcesForLiveStreamingWhilePaused) && VideoPlayerPluginMessagesPigeonInternal.deepEquals(lhs.automaticallyWaitsToMinimizeStalling, rhs.automaticallyWaitsToMinimizeStalling)
+    return VideoPlayerPluginMessagesPigeonInternal.deepEquals(lhs.preferredForwardBufferDuration, rhs.preferredForwardBufferDuration) && VideoPlayerPluginMessagesPigeonInternal.deepEquals(lhs.canUseNetworkResourcesForLiveStreamingWhilePaused, rhs.canUseNetworkResourcesForLiveStreamingWhilePaused) && VideoPlayerPluginMessagesPigeonInternal.deepEquals(lhs.automaticallyWaitsToMinimizeStalling, rhs.automaticallyWaitsToMinimizeStalling) && VideoPlayerPluginMessagesPigeonInternal.deepEquals(lhs.startsLowOnSlowConnection, rhs.startsLowOnSlowConnection)
   }
 
   func hash(into hasher: inout Hasher) {
@@ -362,10 +366,11 @@ struct BufferOptionsMessage: Hashable, CustomStringConvertible {
     VideoPlayerPluginMessagesPigeonInternal.deepHash(value: preferredForwardBufferDuration, hasher: &hasher)
     VideoPlayerPluginMessagesPigeonInternal.deepHash(value: canUseNetworkResourcesForLiveStreamingWhilePaused, hasher: &hasher)
     VideoPlayerPluginMessagesPigeonInternal.deepHash(value: automaticallyWaitsToMinimizeStalling, hasher: &hasher)
+    VideoPlayerPluginMessagesPigeonInternal.deepHash(value: startsLowOnSlowConnection, hasher: &hasher)
   }
 
   public var description: String {
-    return "BufferOptionsMessage(preferredForwardBufferDuration: \(String(describing: preferredForwardBufferDuration)), canUseNetworkResourcesForLiveStreamingWhilePaused: \(String(describing: canUseNetworkResourcesForLiveStreamingWhilePaused)), automaticallyWaitsToMinimizeStalling: \(String(describing: automaticallyWaitsToMinimizeStalling)))"
+    return "BufferOptionsMessage(preferredForwardBufferDuration: \(String(describing: preferredForwardBufferDuration)), canUseNetworkResourcesForLiveStreamingWhilePaused: \(String(describing: canUseNetworkResourcesForLiveStreamingWhilePaused)), automaticallyWaitsToMinimizeStalling: \(String(describing: automaticallyWaitsToMinimizeStalling)), startsLowOnSlowConnection: \(String(describing: startsLowOnSlowConnection)))"
   }
 }
 
@@ -528,7 +533,7 @@ protocol AVFoundationVideoPlayerApi {
   func createTexturePlayer(options creationOptions: CreationOptions) throws -> TexturePlayerIds
   func setMixWithOthers(_ mixWithOthers: Bool) throws
   func setCacheOptions(_ msg: CacheOptionsMessage) throws
-  func preloadIntoCache(uri: String, segmentCount: Int64, httpHeaders: [String: String], completion: @escaping (Result<Void, Error>) -> Void)
+  func preloadIntoCache(uri: String, segmentCount: Int64, httpHeaders: [String: String], startsLowOnSlowConnection: Bool, completion: @escaping (Result<Void, Error>) -> Void)
   func cancelPreload(forURL uri: String) throws
   func fileURLForAsset(name asset: String, package: String?) throws -> String?
 }
@@ -619,7 +624,8 @@ class AVFoundationVideoPlayerApiSetup {
         let uriArg = args[0] as! String
         let segmentCountArg = args[1] as! Int64
         let httpHeadersArg = args[2] as! [String: String]
-        api.preloadIntoCache(uri: uriArg, segmentCount: segmentCountArg, httpHeaders: httpHeadersArg) { result in
+        let startsLowOnSlowConnectionArg = args[3] as! Bool
+        api.preloadIntoCache(uri: uriArg, segmentCount: segmentCountArg, httpHeaders: httpHeadersArg, startsLowOnSlowConnection: startsLowOnSlowConnectionArg) { result in
           switch result {
           case .success:
             reply(wrapResult(nil))

@@ -271,6 +271,7 @@ class BufferOptionsMessage {
     required this.preferredForwardBufferDuration,
     required this.canUseNetworkResourcesForLiveStreamingWhilePaused,
     required this.automaticallyWaitsToMinimizeStalling,
+    required this.startsLowOnSlowConnection,
   });
 
   int preferredForwardBufferDuration;
@@ -279,11 +280,14 @@ class BufferOptionsMessage {
 
   bool automaticallyWaitsToMinimizeStalling;
 
+  bool startsLowOnSlowConnection;
+
   List<Object?> _toList() {
     return <Object?>[
       preferredForwardBufferDuration,
       canUseNetworkResourcesForLiveStreamingWhilePaused,
       automaticallyWaitsToMinimizeStalling,
+      startsLowOnSlowConnection,
     ];
   }
 
@@ -296,6 +300,7 @@ class BufferOptionsMessage {
       preferredForwardBufferDuration: result[0]! as int,
       canUseNetworkResourcesForLiveStreamingWhilePaused: result[1]! as bool,
       automaticallyWaitsToMinimizeStalling: result[2]! as bool,
+      startsLowOnSlowConnection: result[3]! as bool,
     );
   }
 
@@ -308,7 +313,7 @@ class BufferOptionsMessage {
     if (identical(this, other)) {
       return true;
     }
-    return _deepEquals(preferredForwardBufferDuration, other.preferredForwardBufferDuration) && _deepEquals(canUseNetworkResourcesForLiveStreamingWhilePaused, other.canUseNetworkResourcesForLiveStreamingWhilePaused) && _deepEquals(automaticallyWaitsToMinimizeStalling, other.automaticallyWaitsToMinimizeStalling);
+    return _deepEquals(preferredForwardBufferDuration, other.preferredForwardBufferDuration) && _deepEquals(canUseNetworkResourcesForLiveStreamingWhilePaused, other.canUseNetworkResourcesForLiveStreamingWhilePaused) && _deepEquals(automaticallyWaitsToMinimizeStalling, other.automaticallyWaitsToMinimizeStalling) && _deepEquals(startsLowOnSlowConnection, other.startsLowOnSlowConnection);
   }
 
   @override
@@ -317,7 +322,7 @@ class BufferOptionsMessage {
 
   @override
   String toString() {
-    return 'BufferOptionsMessage(preferredForwardBufferDuration: $preferredForwardBufferDuration, canUseNetworkResourcesForLiveStreamingWhilePaused: $canUseNetworkResourcesForLiveStreamingWhilePaused, automaticallyWaitsToMinimizeStalling: $automaticallyWaitsToMinimizeStalling)';
+    return 'BufferOptionsMessage(preferredForwardBufferDuration: $preferredForwardBufferDuration, canUseNetworkResourcesForLiveStreamingWhilePaused: $canUseNetworkResourcesForLiveStreamingWhilePaused, automaticallyWaitsToMinimizeStalling: $automaticallyWaitsToMinimizeStalling, startsLowOnSlowConnection: $startsLowOnSlowConnection)';
   }
 }
 
@@ -588,14 +593,14 @@ class AVFoundationVideoPlayerApi {
     ;
   }
 
-  Future<void> preloadIntoCache(String uri, int segmentCount, Map<String, String> httpHeaders) async {
+  Future<void> preloadIntoCache(String uri, int segmentCount, Map<String, String> httpHeaders, bool startsLowOnSlowConnection) async {
     final pigeonVar_channelName = 'dev.flutter.pigeon.video_player_avfoundation.AVFoundationVideoPlayerApi.preloadIntoCache$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
       binaryMessenger: pigeonVar_binaryMessenger,
     );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[uri, segmentCount, httpHeaders]);
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[uri, segmentCount, httpHeaders, startsLowOnSlowConnection]);
     final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
 
     _extractReplyValueOrThrow(

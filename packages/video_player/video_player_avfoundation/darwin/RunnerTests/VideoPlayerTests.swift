@@ -941,7 +941,7 @@ private let hlsAudioTestURI =
     // Until it listens, players and preloads skip the cache.
     #expect(cacheManager.resolvedURL(for: url) == url)
     var preloadCompleted = false
-    cacheManager.preloadURL(hlsTestURI, segmentCount: 1, httpHeaders: [:]) { _ in
+    cacheManager.preloadURL(hlsTestURI, segmentCount: 1, httpHeaders: [:], startsLow: false) { _ in
       preloadCompleted = true
     }
     #expect(preloadCompleted)
@@ -1060,7 +1060,7 @@ private let hlsAudioTestURI =
 
     let ended = try await downloadsEnded(of: clip) {
       let error: Error? = await withCheckedContinuation { continuation in
-        cacheManager.preloadURL(url, segmentCount: 1, httpHeaders: [:]) {
+        cacheManager.preloadURL(url, segmentCount: 1, httpHeaders: [:], startsLow: false) {
           continuation.resume(returning: $0)
         }
       }
@@ -1088,7 +1088,7 @@ private let hlsAudioTestURI =
     let storedBytes = SJMediaCacheServer.shared().countOfBytesAllCaches
 
     let ended = try await downloadsEnded(of: clip) {
-      cacheManager.preloadURL(url, segmentCount: 1, httpHeaders: [:]) { _ in }
+      cacheManager.preloadURL(url, segmentCount: 1, httpHeaders: [:], startsLow: false) { _ in }
       try await waitUntil { origin.requestedPaths.lines.count >= 5 }
       cacheManager.cancelPreload(forURL: url)
     }
@@ -1123,7 +1123,7 @@ private let hlsAudioTestURI =
     let storedBytes = SJMediaCacheServer.shared().countOfBytesAllCaches
 
     let asked = try await requests { _ in
-      cacheManager.preloadURL(url, segmentCount: 0, httpHeaders: [:]) { #expect($0 == nil) }
+      cacheManager.preloadURL(url, segmentCount: 0, httpHeaders: [:], startsLow: false) { #expect($0 == nil) }
       try await waitUntil {
         origin.requestedPaths.lines.filter { $0 == segment }.count >= Array(blocks).count
       }
@@ -1138,7 +1138,7 @@ private let hlsAudioTestURI =
 
     let loaded = try await requests { _ in
       let error: Error? = await withCheckedContinuation { continuation in
-        cacheManager.preloadURL(url, segmentCount: 1, httpHeaders: [:]) {
+        cacheManager.preloadURL(url, segmentCount: 1, httpHeaders: [:], startsLow: false) {
           continuation.resume(returning: $0)
         }
       }
@@ -1226,6 +1226,371 @@ private let hlsAudioTestURI =
       UserDefaults.standard.removeObject(forKey: key)
     }
   #endif
+
+  // MARK: - Low Start Tests
+
+  /// A media playlist of segments of 4 s, but for the ones given.
+  private func playlist(
+    _ quality: Int, count: Int = 3, first: String = "4.000000", last: String = "2.000000"
+  ) -> String {
+    let segments = (1...count).map {
+      "#EXTINF:\($0 == 1 ? first : $0 == count ? last : "4.000000"),\na_\(quality)_\($0).ts\n"
+    }
+    return "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n"
+      + "#EXT-X-PLAYLIST-TYPE:VOD\n" + segments.joined() + "#EXT-X-ENDLIST\n"
+  }
+
+  private func lowStartPlaylist(low: String, own: String) throws -> String? {
+    FVPLowStart.playlist(
+      withLowPlaylist: low, at: try #require(URL(string: "http://127.0.0.1:9/low/a.m3u8")),
+      playlist: own, at: try #require(URL(string: "http://127.0.0.1:9/own/a.m3u8")))
+  }
+
+  @Test func aLowStartHoldsTheVideoTwiceAndOnlyItsFirstSegmentLow() throws {
+    let own = "http://127.0.0.1:9/own/a_720"
+    #expect(
+      try lowStartPlaylist(low: playlist(360), own: playlist(720)) == """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-TARGETDURATION:4
+        #EXT-X-MEDIA-SEQUENCE:0
+        #EXT-X-PLAYLIST-TYPE:VOD
+        #EXT-X-PROGRAM-DATE-TIME:2001-01-01T01:00:00.000Z
+        #EXTINF:4.000000,
+        http://127.0.0.1:9/low/a_360_1.ts
+        #EXT-X-DISCONTINUITY
+        #EXTINF:4.000000,
+        \(own)_2.ts
+        #EXTINF:2.000000,
+        \(own)_3.ts
+        #EXT-X-DISCONTINUITY
+        #EXT-X-PROGRAM-DATE-TIME:2001-01-02T00:00:00.000Z
+        #EXTINF:4.000000,
+        \(own)_1.ts
+        #EXTINF:4.000000,
+        \(own)_2.ts
+        #EXTINF:2.000000,
+        \(own)_3.ts
+        #EXT-X-ENDLIST
+
+        """)
+  }
+
+  @Test func aVideoThatIsNotPlainThroughoutHasNoLowStart() throws {
+    let own = playlist(720)
+    let first = "#EXTINF:4.000000,\na_720_1.ts"
+    // One segment, another number of them, or a first one of another length.
+    #expect(try lowStartPlaylist(low: playlist(360, count: 1), own: playlist(720, count: 1)) == nil)
+    #expect(try lowStartPlaylist(low: playlist(360, count: 2), own: own) == nil)
+    #expect(try lowStartPlaylist(low: playlist(360, first: "3.9"), own: own) == nil)
+    // Live, or not a playlist at all.
+    let live = own.replacingOccurrences(of: "#EXT-X-ENDLIST\n", with: "")
+    #expect(try lowStartPlaylist(low: playlist(360), own: live) == nil)
+    #expect(try lowStartPlaylist(low: playlist(360), own: "") == nil)
+    #expect(try lowStartPlaylist(low: "<html>\n</html>\n", own: own) == nil)
+    // A length or an address that cannot be read.
+    #expect(try lowStartPlaylist(low: playlist(360), own: playlist(720, last: "x")) == nil)
+    let unreadable = own.replacingOccurrences(of: "a_720_2.ts", with: "http://[a_720_2.ts")
+    #expect(try lowStartPlaylist(low: playlist(360), own: unreadable) == nil)
+    // Tags of which it is not known what they mean for the video a second time.
+    for tag in [
+      "#EXT-X-KEY:METHOD=AES-128,URI=\"a.key\"", "#EXT-X-MAP:URI=\"a.mp4\"", "#EXT-X-DISCONTINUITY",
+      "#EXT-X-BYTERANGE:1000@0", "#EXT-X-PLAYLIST-TYPE:EVENT", "#EXT-X-SOMETHING-NEW",
+    ] {
+      for place in [first, "#EXTINF:2.000000"] {
+        let other = own.replacingOccurrences(of: place, with: "\(tag)\n\(place)")
+        #expect(other != own)
+        #expect(try lowStartPlaylist(low: playlist(360), own: other) == nil, "\(tag)")
+      }
+    }
+  }
+
+  @Test func theQualityOfAVideoIsKnownFromAPlaylistWithOne() throws {
+    let url = try #require(URL(string: "http://127.0.0.1:9/a.m3u8?url=1"))
+    let stream = "#EXT-X-STREAM-INF:BANDWIDTH=1000000\n"
+    let quality = { FVPLowStart.qualityPlaylistURL(inMasterPlaylist: $0, at: url)?.absoluteString }
+    #expect(quality("#EXTM3U\n\(stream)/b/c.m3u8?url=2\n") == "http://127.0.0.1:9/b/c.m3u8?url=2")
+    #expect(quality("#EXTM3U\n\(stream)b.m3u8\n\(stream)c.m3u8\n") == nil)
+    #expect(quality("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"d.m3u8\"\n\(stream)b.m3u8\n") == nil)
+    #expect(quality(playlist(720)) == nil)
+  }
+
+  /// A cache manager on a connection measured with `samples`, in bits per second.
+  private func cacheManager(measuring samples: [Double]) async throws -> VideoPlayerCacheManager {
+    let cacheManager = try listeningCacheManager()
+    // The estimate starts anew once the kind of network is known.
+    try await Task.sleep(nanoseconds: 500_000_000)
+    samples.forEach { cacheManager.addThroughputSample($0) }
+    return cacheManager
+  }
+
+  @Test(arguments: [
+    ([], false), ([5_000_000], false), ([5_000_000, 5_000_000], true),
+    ([8_000_000, 8_000_000], false), ([2_000_000, 40_000_000], false),
+    ([40_000_000, 2_000_000, 2_000_000, 2_000_000], false),
+  ] as [([Double], Bool)])
+  func onlyAConnectionMeasuredAsSlowGivesALowStart(samples: [Double], isLow: Bool) async throws {
+    let cacheManager = try await cacheManager(measuring: samples)
+    let url = try #require(URL(string: "http://127.0.0.1:9/clips/a/a.m3u8"))
+    let resolved = cacheManager.resolvedURL(for: url)
+    #expect(resolved.host == "127.0.0.1")
+    #expect((cacheManager.lowStart(for: url, resolvedURL: resolved) != nil) == isLow)
+    // Not cached, or not an HLS video.
+    #expect(cacheManager.lowStart(for: url, resolvedURL: url) == nil)
+    let file = try #require(URL(string: "http://127.0.0.1:9/clips/a/a.mp4"))
+    #expect(
+      cacheManager.lowStart(for: file, resolvedURL: cacheManager.resolvedURL(for: file)) == nil)
+  }
+
+  /// An origin with a video of two qualities.
+  private func origin(of name: String) throws -> StubServer {
+    let clip = "/clips/\(name)"
+    func playlist(_ quality: Int) -> String {
+      self.playlist(quality).replacingOccurrences(of: "a_\(quality)_", with: "\(name)_\(quality)_0000")
+    }
+    return try StubServer(answers: [
+      "\(clip)/\(name).m3u8": (
+        0.1,
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=360x640\n360p/\(name)_360.m3u8\n"
+          + "#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=720x1280\n720p/\(name)_720.m3u8\n"
+      ),
+      "\(clip)/360p/\(name)_360.m3u8": (0, playlist(360)),
+      "\(clip)/720p/\(name)_720.m3u8": (0, playlist(720)),
+      "\(clip)/360p/\(name)_360_00001.ts": (0, "low segment"),
+      "\(clip)/720p/\(name)_720_00001.ts": (0, "own segment"),
+    ])
+  }
+
+  private func preload(
+    _ url: String, with cacheManager: VideoPlayerCacheManager, startsLow: Bool
+  ) async -> Error? {
+    await withCheckedContinuation { continuation in
+      cacheManager.preloadURL(url, segmentCount: 1, httpHeaders: [:], startsLow: startsLow) {
+        continuation.resume(returning: $0)
+      }
+    }
+  }
+
+  // The app's own requests. The cache server's follow from them.
+  @Test(arguments: [
+    ("clip-fast", 40_000_000, true), ("clip-story", 5_000_000, false), ("clip-new", 0, true),
+  ] as [(String, Double, Bool)])
+  func aVideoWithoutALowStartIsLoadedAsEver(
+    name: String, speed: Double, startsLow: Bool
+  ) async throws {
+    let cacheManager = try await cacheManager(measuring: speed > 0 ? [speed, speed] : [])
+    let origin = try origin(of: name)
+    let clip = "/clips/\(name)"
+    #expect(
+      await preload(
+        "http://127.0.0.1:\(origin.port)\(clip)/\(name).m3u8", with: cacheManager,
+        startsLow: startsLow) == nil)
+    try await Task.sleep(nanoseconds: 200_000_000)
+    #expect(
+      origin.requestedPaths.lines.sorted() == [
+        "\(clip)/720p/\(name)_720.m3u8", "\(clip)/720p/\(name)_720_00001.ts",
+        "\(clip)/\(name).m3u8", "\(clip)/\(name)_720.m3u8", "\(clip)/\(name)_720_00001.ts",
+      ])
+  }
+
+  @Test func onASlowConnectionAPreloadFetchesTheLowSegmentAndThePlayerNothingElse() async throws {
+    let cacheManager = try await cacheManager(measuring: [5_000_000, 5_000_000])
+    for name in ["clip-slow-1", "clip-slow-2"] {
+      let origin = try origin(of: name)
+      let clip = "/clips/\(name)"
+      let address = "http://127.0.0.1:\(origin.port)\(clip)/\(name).m3u8"
+      #expect(await preload(address, with: cacheManager, startsLow: true) == nil)
+      try await Task.sleep(nanoseconds: 200_000_000)
+      let files = [
+        "\(clip)/360p/\(name)_360.m3u8", "\(clip)/360p/\(name)_360_00001.ts",
+        "\(clip)/720p/\(name)_720.m3u8", "\(clip)/\(name).m3u8", "\(clip)/\(name)_720.m3u8",
+      ]
+      #expect(origin.requestedPaths.lines.sorted() == files)
+
+      let url = try #require(URL(string: address))
+      let lowStart = try #require(
+        cacheManager.lowStart(for: url, resolvedURL: cacheManager.resolvedURL(for: url)))
+      try await waitUntil { lowStart.lowDuration == 4 }
+      #expect(origin.requestedPaths.lines.sorted() == files)
+    }
+  }
+
+  @Test func lowStartsArePreloadedTwoAtATimeAndNotOnceCanceled() async throws {
+    let cacheManager = try await cacheManager(measuring: [5_000_000, 5_000_000])
+    let origins = try (1...4).map { try origin(of: "clip-row-\($0)") }
+    let addresses = origins.enumerated().map {
+      "http://127.0.0.1:\($1.port)/clips/clip-row-\($0 + 1)/clip-row-\($0 + 1).m3u8"
+    }
+    async let first = preload(addresses[0], with: cacheManager, startsLow: true)
+    async let second = preload(addresses[1], with: cacheManager, startsLow: true)
+    async let third = preload(addresses[2], with: cacheManager, startsLow: true)
+    async let fourth = preload(addresses[3], with: cacheManager, startsLow: true)
+    // The master playlists take 100 ms.
+    try await waitUntil { origins.filter { !$0.requestedPaths.lines.isEmpty }.count == 2 }
+    try await Task.sleep(nanoseconds: 50_000_000)
+    let begun = origins.map { !$0.requestedPaths.lines.isEmpty }
+    #expect(begun.filter { $0 }.count == 2)
+    let waiting = try #require(begun.lastIndex(of: false))
+    cacheManager.cancelPreload(forURL: addresses[waiting])
+
+    let errors = await [first, second, third, fourth]
+    #expect(errors.map { $0 != nil } == (0..<4).map { $0 == waiting })
+    #expect(origins.map { $0.requestedPaths.lines.isEmpty } == (0..<4).map { $0 == waiting })
+  }
+
+  @Test func aPreloadCanceledBeforeItKnowsItsSegmentFetchesNone() async throws {
+    let cacheManager = try await cacheManager(measuring: [5_000_000, 5_000_000])
+    let name = "clip-left"
+    let origin = try origin(of: name)
+    let address = "http://127.0.0.1:\(origin.port)/clips/\(name)/\(name).m3u8"
+    async let error = preload(address, with: cacheManager, startsLow: true)
+    try await waitUntil { !origin.requestedPaths.lines.isEmpty }
+    cacheManager.cancelPreload(forURL: address)
+    #expect(await error != nil)
+    #expect(!origin.requestedPaths.lines.contains { $0.hasSuffix("720_00001.ts") })
+  }
+
+  /// A video of 20 s, its first 4 s low, at `seconds` of its item.
+  private func lowStartPlayer(
+    at seconds: Double, item: AVPlayerItem? = nil
+  ) throws -> (FVPVideoPlayer, SetTimePlayer, StubEventListener) {
+    let item = try item ?? TwoRoundItem.make()
+    let avPlayer = SetTimePlayer(playerItem: item)
+    avPlayer.seconds = seconds
+    (item as? TwoRoundItem)?.player = avPlayer
+    let player = FVPVideoPlayer(
+      playerItem: StubPlayerItem(), avFactory: StubFVPAVFactory(player: avPlayer),
+      viewProvider: StubViewProvider())
+    let url = try #require(URL(string: "https://example.com/a.m3u8"))
+    let resolvedURL = try #require(URL(string: "http://127.0.0.1:9/a.m3u8"))
+    let playlist = try lowStartPlaylist(
+      low: playlist(360, count: 5, last: "4.000000"),
+      own: playlist(720, count: 5, last: "4.000000"))
+    player.lowStart = FVPLowStart(videoURL: url, resolvedURL: resolvedURL) { $0(playlist) }
+    let listener = StubEventListener()
+    player.eventListener = listener
+    return (player, avPlayer, listener)
+  }
+
+  @Test func aLowStartReportsTheLengthAndThePositionOfTheVideo() throws {
+    let (player, avPlayer, listener) = try lowStartPlayer(at: 0)
+    #expect(listener.initializationDuration == 20_000)
+    for (time, position) in [
+      (0, 0), (3.5, 3_500), (19.9, 19_900), (20.3, 20_000), (20.5, 0), (23.5, 3_000),
+    ] {
+      avPlayer.seconds = time
+      var error: FlutterError?
+      #expect(player.position(&error)?.intValue == position)
+    }
+  }
+
+  @Test func aLowStartReportsWhatIsLoadedOfTheVideo() throws {
+    let item = try TwoRoundItem.make()
+    let (player, avPlayer, listener) = try lowStartPlayer(at: 1, item: item)
+    item.load(0...8)
+    #expect(listener.bufferRegions == [[0, 8_000]])
+    // The second round is not more of the video.
+    avPlayer.seconds = 15
+    item.load(12...26)
+    #expect(listener.bufferRegions == [[12_000, 8_000]])
+    avPlayer.seconds = 21
+    item.load(16...30)
+    #expect(listener.bufferRegions == [[0, 9_500]])
+    withExtendedLifetime(player) {}
+  }
+
+  @Test func aLowStartRepeatsInItsOwnQuality() throws {
+    let item = try TwoRoundItem.make()
+    let (player, _, listener) = try lowStartPlayer(at: 40.5, item: item)
+    var error: FlutterError?
+    player.setLooping(true, error: &error)
+    NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: item)
+    #expect(item.secondRoundPosition == 0)
+    #expect(!listener.isCompleted)
+    #expect(!item.forwardPlaybackEndTime.isValid)
+  }
+
+  // The second round's start in the item, whether the video repeats, how far it is loaded -> repeats
+  @Test(arguments: [
+    // The sound is longer than the picture: the item would go on with it.
+    (20.5, true, 26.0, true),
+    // The media is shorter than the playlist says: the second round plays already.
+    (19.5, true, 26.0, false),
+    (20.5, true, 20.5, false), (20.5, false, 26.0, false),
+  ])
+  func aLowStartRepeatsWhereTheVideoEnds(
+    secondRoundStart: Double, isLooping: Bool, loaded: Double, repeats: Bool
+  ) throws {
+    let item = try TwoRoundItem.make()
+    item.secondRoundStart = secondRoundStart
+    let (player, avPlayer, _) = try lowStartPlayer(at: 0, item: item)
+    var error: FlutterError?
+    player.setLooping(isLooping, error: &error)
+    avPlayer.seconds = 20
+    item.load(12...loaded)
+    let boundary = try #require(avPlayer.boundary)
+    #expect(boundary.seconds == 20)
+    boundary.block()
+    #expect(item.secondRoundPosition == (repeats ? 0 : nil))
+    player.disposeWithError(&error)
+    #expect(avPlayer.boundary == nil)
+  }
+
+  // No such video is asked to start low. One that is ends where it should.
+  @Test(arguments: [(5.0, 20.0), (25.0, 40.5)])
+  func aLowStartThatDoesNotRepeatEndsWithTheVideo(seconds: Double, end: Double) throws {
+    let item = try TwoRoundItem.make()
+    let (player, _, listener) = try lowStartPlayer(at: seconds, item: item)
+    var error: FlutterError?
+    player.setLooping(false, error: &error)
+    #expect(item.forwardPlaybackEndTime.seconds == end)
+    NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: item)
+    #expect(listener.isCompleted)
+  }
+
+  // position asked for, where the item is, whether it plays -> where in the item it goes, or in the
+  // second round
+  @Test(arguments: [
+    // Forward, and back to what was sharp, in the round that plays.
+    (10_000, 2.0, true, 10.0, nil), (6_000, 12.0, true, 6.0, nil), (6_000, 32.0, true, 26.5, nil),
+    // Back to the first 4 s: low only for one that has not been past them, or that is put back.
+    (1_000, 2.0, true, 1.0, nil), (1_000, 12.0, true, nil, 1.0), (0, 12.0, true, nil, 0.0),
+    (1_000, 12.0, false, nil, 1.0), (0, 12.0, false, 0.0, nil), (0, 32.0, false, 20.5, nil),
+    // To its end.
+    (20_000, 12.0, true, 20.0, nil), (20_000, 32.0, true, 40.5, nil),
+  ] as [(Int, Double, Bool, Double?, Double?)])
+  func aLowStartIsSoughtInTheVideo(
+    position: Int, seconds: Double, isPlaying: Bool, itemSeconds: Double?,
+    secondRoundPosition: Double?
+  ) async throws {
+    let item = try TwoRoundItem.make()
+    let (player, avPlayer, _) = try lowStartPlayer(at: seconds, item: item)
+    var error: FlutterError?
+    if isPlaying { player.playWithError(&error) }
+    await asyncSeekTo(player: player, time: position)
+    #expect(avPlayer.seekTime?.seconds == itemSeconds)
+    #expect(item.secondRoundPosition == secondRoundPosition)
+  }
+
+  @Test func aPausedLowStartAlreadyAtThePositionIsNotSought() async throws {
+    let (player, avPlayer, _) = try lowStartPlayer(at: 23.5)
+    await asyncSeekTo(player: player, time: 3_000)
+    #expect(avPlayer.seekTime == nil)
+  }
+
+  @Test func aLowStartGoesOnAsTheWholeVideoOnAnAirPlayReceiver() async throws {
+    let url = try #require(URL(string: "lowstart://127.0.0.1:9/a.m3u8"))
+    let cachedItem = TwoRoundItem(asset: AVURLAsset(url: url), automaticallyLoadedAssetKeys: nil)
+    let (player, avPlayer, _) = try lowStartPlayer(at: 26.5, item: cachedItem)
+    avPlayer.startExternalPlayback()
+    await withCheckedContinuation { continuation in
+      DispatchQueue.main.async { continuation.resume() }
+    }
+    let item = try #require(avPlayer.currentItem)
+    #expect((item.asset as? AVURLAsset)?.url.absoluteString == "https://example.com/a.m3u8")
+    #expect(item.currentTime().seconds == 6)
+    #expect(player.lowStart == nil)
+  }
 
   // MARK: - Audio Track Tests
 

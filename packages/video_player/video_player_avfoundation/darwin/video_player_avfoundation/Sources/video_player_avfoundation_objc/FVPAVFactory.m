@@ -47,6 +47,12 @@
   [self.asset loadTracksWithMediaType:mediaType completionHandler:completionHandler];
 }
 
+- (void)setResourceLoaderDelegate:(id<AVAssetResourceLoaderDelegate>)delegate {
+  [((AVURLAsset *)self.asset).resourceLoader
+      setDelegate:delegate
+            queue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
+}
+
 @end
 
 #pragma mark -

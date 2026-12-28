@@ -6,6 +6,7 @@
 
 #import "./VideoPlayerInstanceMessages.g.h"
 #import "FVPAVFactory.h"
+#import "FVPLowStart.h"
 #import "FVPVideoEventListener.h"
 #import "FVPViewProvider.h"
 
@@ -33,6 +34,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) int64_t position;
 /// The event listener to report video events to.
 @property(nonatomic, nullable) NSObject<FVPVideoEventListener> *eventListener;
+/// What serves the item's playlist, for a video that starts in its lowest quality. The playlist
+/// holds the video twice; this class reports and seeks only within the round that plays.
+@property(nonatomic, nullable) FVPLowStart *lowStart;
 /// A block that will be called when dispose is called.
 @property(nonatomic, nullable, copy) void (^onDisposed)(void);
 

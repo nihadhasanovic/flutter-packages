@@ -89,6 +89,89 @@ final class TestAsset: NSObject, FVPAVAsset {
   func tracks(withMediaType mediaType: AVMediaType) -> [AVAssetTrack] {
     return tracks ?? []
   }
+
+  func setResourceLoaderDelegate(_ delegate: AVAssetResourceLoaderDelegate) {}
+}
+
+/// The item of a video of 20 s that started low, which holds it twice.
+final class TwoRoundItem: AVPlayerItem, @unchecked Sendable {
+  /// Where its media starts the second round: later than the video's length, or earlier.
+  var secondRoundStart = 20.5
+  weak var player: AVPlayer?
+  /// Where in the second round it was sent by date.
+  private(set) var secondRoundPosition: Double?
+  private var loadedRange = CMTimeRange.zero
+
+  static func make() throws -> TwoRoundItem {
+    let video = AVMutableComposition()
+    let track = video.addMutableTrack(
+      withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
+    track?.insertEmptyTimeRange(
+      CMTimeRange(start: .zero, duration: CMTime(value: 40, timescale: 1)))
+    return TwoRoundItem(asset: video, automaticallyLoadedAssetKeys: nil)
+  }
+
+  override var status: AVPlayerItem.Status { .readyToPlay }
+  override var loadedTimeRanges: [NSValue] { [NSValue(timeRange: loadedRange)] }
+
+  func load(_ seconds: ClosedRange<Double>) {
+    willChangeValue(forKey: "loadedTimeRanges")
+    loadedRange = CMTimeRange(
+      start: CMTime(seconds: seconds.lowerBound, preferredTimescale: 1000),
+      end: CMTime(seconds: seconds.upperBound, preferredTimescale: 1000))
+    didChangeValue(forKey: "loadedTimeRanges")
+  }
+
+  override func currentTime() -> CMTime { player?.currentTime() ?? .zero }
+
+  override func currentDate() -> Date? {
+    guard let seconds = player?.currentTime().seconds else { return nil }
+    return Date(
+      timeIntervalSinceReferenceDate: seconds < secondRoundStart
+        ? 3_600 + seconds : 86_400 + seconds - secondRoundStart)
+  }
+
+  override func seek(to date: Date, completionHandler: ((Bool) -> Void)?) -> Bool {
+    secondRoundPosition = date.timeIntervalSinceReferenceDate - 86_400
+    completionHandler?(true)
+    return true
+  }
+}
+
+/// A player whose time is set.
+final class SetTimePlayer: AVPlayer, @unchecked Sendable {
+  var seconds = 0.0
+  private(set) var seekTime: CMTime?
+  /// What the player does once it has played to a time.
+  private(set) var boundary: (seconds: Double, block: () -> Void)?
+  private var isOnReceiver = false
+
+  override func currentTime() -> CMTime { CMTime(seconds: seconds, preferredTimescale: 1000) }
+
+  override func addBoundaryTimeObserver(
+    forTimes times: [NSValue], queue: DispatchQueue?, using block: @escaping @Sendable () -> Void
+  ) -> Any {
+    boundary = (times[0].timeValue.seconds, block)
+    return NSObject()
+  }
+
+  override func removeTimeObserver(_ observer: Any) { boundary = nil }
+
+  override var isExternalPlaybackActive: Bool { isOnReceiver }
+
+  override func seek(
+    to time: CMTime, toleranceBefore: CMTime, toleranceAfter: CMTime,
+    completionHandler: @escaping @Sendable (Bool) -> Void
+  ) {
+    seekTime = time
+    completionHandler(true)
+  }
+
+  func startExternalPlayback() {
+    willChangeValue(forKey: "externalPlaybackActive")
+    isOnReceiver = true
+    didChangeValue(forKey: "externalPlaybackActive")
+  }
 }
 
 /// A player whose video an AirPlay receiver plays once `startExternalPlayback` was called.
@@ -302,13 +385,15 @@ final class StubEventListener: NSObject, FVPVideoEventListener {
   var onInitialized: (() -> Void)?
   private(set) var initializationDuration: Int64 = 0
   private(set) var initializationSize: CGSize = .zero
+  private(set) var bufferRegions: [[NSNumber]] = []
+  private(set) var isCompleted = false
 
   init(onInitialized: (() -> Void)? = nil) {
     self.onInitialized = onInitialized
     super.init()
   }
 
-  func videoPlayerDidComplete() {}
+  func videoPlayerDidComplete() { isCompleted = true }
   func videoPlayerDidEndBuffering() {}
   func videoPlayerDidError(withMessage errorMessage: String) {}
   func videoPlayerDidInitialize(withDuration duration: Int64, size: CGSize) {
@@ -318,7 +403,7 @@ final class StubEventListener: NSObject, FVPVideoEventListener {
   }
   func videoPlayerDidSetPlaying(_ playing: Bool) {}
   func videoPlayerDidStartBuffering() {}
-  func videoPlayerDidUpdateBufferRegions(_ regions: [[NSNumber]]!) {}
+  func videoPlayerDidUpdateBufferRegions(_ regions: [[NSNumber]]!) { bufferRegions = regions }
   func videoPlayerWasDisposed() {}
 }
 

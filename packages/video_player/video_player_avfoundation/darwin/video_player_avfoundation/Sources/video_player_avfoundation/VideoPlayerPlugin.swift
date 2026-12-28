@@ -268,14 +268,15 @@ public final class VideoPlayerPlugin: NSObject, FlutterPlugin, AVFoundationVideo
   }
 
   func createPlatformViewPlayer(options params: CreationOptions) throws -> Int64 {
-    let item = try playerItem(with: params)
+    let (item, lowStart) = try playerItem(with: params)
     let player = FVPVideoPlayer(playerItem: item, avFactory: avFactory, viewProvider: viewProvider)
+    player.lowStart = lowStart
     applyBufferOptions(params.bufferOptions, to: player)
     return configurePlayer(player, extraDisposeHandler: nil)
   }
 
   func createTexturePlayer(options creationOptions: CreationOptions) throws -> TexturePlayerIds {
-    let item = try playerItem(with: creationOptions)
+    let (item, lowStart) = try playerItem(with: creationOptions)
     let frameUpdater = FVPFrameUpdater(registry: textureRegistry)
     let displayLink = displayLinkFactory.displayLink(with: viewProvider) {
       frameUpdater.displayLinkFired()
@@ -289,6 +290,7 @@ public final class VideoPlayerPlugin: NSObject, FlutterPlugin, AVFoundationVideo
       viewProvider: viewProvider
     )
 
+    player.lowStart = lowStart
     applyBufferOptions(creationOptions.bufferOptions, to: player)
 
     let textureId = textureRegistry.register(player)
@@ -338,10 +340,13 @@ public final class VideoPlayerPlugin: NSObject, FlutterPlugin, AVFoundationVideo
     uri: String,
     segmentCount: Int64,
     httpHeaders: [String: String],
+    startsLowOnSlowConnection: Bool,
     completion: @escaping (Result<Void, Error>) -> Void
   ) {
-    cacheManager.preloadURL(uri, segmentCount: Int(segmentCount), httpHeaders: httpHeaders) {
-      error in
+    cacheManager.preloadURL(
+      uri, segmentCount: Int(segmentCount), httpHeaders: httpHeaders,
+      startsLow: startsLowOnSlowConnection
+    ) { error in
       if let error = error {
         completion(.failure(error))
       } else {
@@ -416,7 +421,9 @@ public final class VideoPlayerPlugin: NSObject, FlutterPlugin, AVFoundationVideo
     )
   }
 
-  private func playerItem(with options: CreationOptions) throws -> FVPAVPlayerItem {
+  /// The item, and what serves its playlist if the video starts in its lowest quality. The player has
+  /// to keep that.
+  private func playerItem(with options: CreationOptions) throws -> (FVPAVPlayerItem, FVPLowStart?) {
     let headers = options.httpHeaders
     let itemOptions = headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers]
     guard let url = URL(string: options.uri) else {
@@ -425,8 +432,15 @@ public final class VideoPlayerPlugin: NSObject, FlutterPlugin, AVFoundationVideo
     // Swaps in the SJMediaCacheServer local proxy URL when cache is enabled for a cacheable
     // http(s) source; local file:// asset URLs are returned unchanged.
     let resolvedURL = cacheManager.resolvedURL(for: url)
-    let asset = avFactory.urlAsset(with: resolvedURL, options: itemOptions)
-    return avFactory.playerItem(with: asset)
+    let startsLow = options.bufferOptions?.startsLowOnSlowConnection ?? false
+    let lowStart =
+      startsLow && headers.isEmpty
+      ? cacheManager.lowStart(for: url, resolvedURL: resolvedURL) : nil
+    let asset = avFactory.urlAsset(with: lowStart?.playlistURL ?? resolvedURL, options: itemOptions)
+    if let lowStart {
+      asset.setResourceLoaderDelegate(lowStart)
+    }
+    return (avFactory.playerItem(with: asset), lowStart)
   }
 }
 

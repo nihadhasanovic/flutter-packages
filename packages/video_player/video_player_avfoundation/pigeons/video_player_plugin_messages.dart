@@ -48,10 +48,12 @@ class BufferOptionsMessage {
     required this.preferredForwardBufferDuration,
     required this.canUseNetworkResourcesForLiveStreamingWhilePaused,
     required this.automaticallyWaitsToMinimizeStalling,
+    required this.startsLowOnSlowConnection,
   });
   final int preferredForwardBufferDuration;
   final bool canUseNetworkResourcesForLiveStreamingWhilePaused;
   final bool automaticallyWaitsToMinimizeStalling;
+  final bool startsLowOnSlowConnection;
 }
 
 class LoggerOptionsMessage {
@@ -89,7 +91,12 @@ abstract class AVFoundationVideoPlayerApi {
   @SwiftFunction('setCacheOptions(_:)')
   void setCacheOptions(CacheOptionsMessage msg);
   @async
-  void preloadIntoCache(String uri, int segmentCount, Map<String, String> httpHeaders);
+  void preloadIntoCache(
+    String uri,
+    int segmentCount,
+    Map<String, String> httpHeaders,
+    bool startsLowOnSlowConnection,
+  );
   @SwiftFunction('cancelPreload(forURL:)')
   void cancelPreload(String uri);
   @SwiftFunction('fileURLForAsset(name:package:)')

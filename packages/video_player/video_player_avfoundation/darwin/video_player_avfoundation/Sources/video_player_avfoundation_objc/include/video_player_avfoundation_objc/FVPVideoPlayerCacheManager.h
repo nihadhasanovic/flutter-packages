@@ -8,6 +8,8 @@
 #import <Foundation/Foundation.h>
 #import <os/log.h>
 
+@class FVPLowStart;
+
 NS_ASSUME_NONNULL_BEGIN
 
 /// Diagnostic log for the video pipeline (subsystem `video_player`, category `VPM`). Write only
@@ -46,6 +48,13 @@ NS_SWIFT_NAME(VideoPlayerCacheManager)
 /// `url` unchanged.
 - (NSURL *)resolvedURLForURL:(NSURL *)url NS_SWIFT_NAME(resolvedURL(for:));
 
+/// What starts `url` in its lowest quality, for a `url` that `resolvedURLForURL:` turned into
+/// `resolvedURL`. Nil if it starts as ever: the connection is fast or not measured yet, or it is no
+/// HLS video from the cache server.
+- (nullable FVPLowStart *)lowStartForURL:(NSURL *)url
+                             resolvedURL:(NSURL *)resolvedURL
+    NS_SWIFT_NAME(lowStart(for:resolvedURL:));
+
 /// Returns the internet URL that `resolvedURLForURL:` turned into `url`, or `url` itself when it is
 /// not one of the local proxy.
 + (NSURL *)internetURLForResolvedURL:(NSURL *)url;
@@ -56,17 +65,22 @@ NS_SWIFT_NAME(VideoPlayerCacheManager)
 
 /// Warms the shared disk cache for `uri` without creating an AVPlayerItem or allocating a
 /// decoder. `completion` is invoked with a non-nil error only on failure. With a `segmentCount`
-/// of 0 only the CDN's edge is asked for the video's first files, and nothing is stored.
+/// of 0 only the CDN's edge is asked for the video's first files, and nothing is stored. With
+/// `startsLow` it fetches what a player with a `lowStartForURL:` begins with, if there is one now.
 - (void)preloadURL:(NSString *)uri
        segmentCount:(NSInteger)segmentCount
         httpHeaders:(NSDictionary<NSString *, NSString *> *)httpHeaders
+          startsLow:(BOOL)startsLow
          completion:(void (^)(NSError *_Nullable))completion
-    NS_SWIFT_NAME(preloadURL(_:segmentCount:httpHeaders:completion:));
+    NS_SWIFT_NAME(preloadURL(_:segmentCount:httpHeaders:startsLow:completion:));
 
 - (void)cancelPreloadForURL:(NSString *)uri NS_SWIFT_NAME(cancelPreload(forURL:));
 
 /// The estimated throughput in bits per second, 0 while unknown. Exposed for tests.
 @property(nonatomic, readonly) double estimatedBitsPerSecond;
+
+/// Adds one measured download to the estimate. Exposed for tests.
+- (void)addThroughputSampleBitsPerSecond:(double)sample NS_SWIFT_NAME(addThroughputSample(_:));
 
 /// The estimate of the last session if it is recent and of a network of the same kind, else 0.
 + (double)savedEstimateForNetworkKind:(FVPNetworkKind)kind

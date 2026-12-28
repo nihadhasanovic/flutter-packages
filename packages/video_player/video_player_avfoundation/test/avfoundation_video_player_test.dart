@@ -14,6 +14,26 @@ import 'package:video_player_platform_interface/video_player_platform_interface.
 
 import 'avfoundation_video_player_test.mocks.dart';
 
+/// Keeps which videos may start low.
+class _LowStartApi extends Fake implements AVFoundationVideoPlayerApi {
+  final List<bool?> players = <bool?>[];
+  final List<bool> preloads = <bool>[];
+
+  @override
+  Future<TexturePlayerIds> createForTextureView(CreationOptions params) async {
+    players.add(params.bufferOptions?.startsLowOnSlowConnection);
+    return TexturePlayerIds(playerId: 1, textureId: 101);
+  }
+
+  @override
+  Future<void> preloadIntoCache(
+    String uri,
+    int segmentCount,
+    Map<String, String> httpHeaders,
+    bool startsLowOnSlowConnection,
+  ) async => preloads.add(startsLowOnSlowConnection);
+}
+
 @GenerateNiceMocks(<MockSpec<Object>>[
   MockSpec<AVFoundationVideoPlayerApi>(),
   MockSpec<VideoPlayerInstanceApi>(),
@@ -182,6 +202,30 @@ void main() {
       expect(creationOptions.uri, assetUrl);
       expect(playerId, newPlayerId);
       expect(player.buildViewWithOptions(VideoViewOptions(playerId: playerId!)), isA<Texture>());
+    });
+
+    test('only a video said to may start low', () async {
+      final api = _LowStartApi();
+      final player = AVFoundationVideoPlayer(pluginApi: api);
+      for (final options in <VideoPlayerBufferOptions>[
+        const VideoPlayerBufferOptions(),
+        const VideoPlayerBufferOptions(preferredForwardBufferDuration: 5),
+        const AVFoundationBufferOptions(startsLowOnSlowConnection: false),
+        const AVFoundationBufferOptions(startsLowOnSlowConnection: true),
+      ]) {
+        await player.createWithOptions(
+          VideoCreationOptions(
+            dataSource: DataSource(sourceType: DataSourceType.network, uri: 'https://example.com'),
+            viewType: VideoViewType.textureView,
+          ),
+          videoPlayerBufferOptions: options,
+        );
+      }
+      expect(api.players, <bool?>[null, false, false, true]);
+
+      await player.preloadIntoCache('https://example.com');
+      await player.preloadIntoCache('https://example.com', startsLowOnSlowConnection: true);
+      expect(api.preloads, <bool>[false, true]);
     });
 
     test('createWithOptions with network', () async {
