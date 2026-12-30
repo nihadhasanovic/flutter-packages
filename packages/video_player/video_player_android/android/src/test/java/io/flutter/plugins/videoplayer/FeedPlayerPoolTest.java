@@ -48,6 +48,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -208,6 +209,49 @@ public class FeedPlayerPoolTest {
     verify(players.get(1)).prepare();
     // Out of the feed's window: it loads nothing until it is given another video.
     verify(players.get(2), never()).prepare();
+  }
+
+  @Test
+  public void onlyTheVideoTheUserWaitsForIsAskedAgain() {
+    Map<String, Object> create = create();
+    create.put("enableCache", true);
+    create.put("cacheDirectory", "streaming");
+    pool.dispose();
+    players.clear();
+    pool = newPool(mock(BinaryMessenger.class));
+    call("create", create);
+    try (MockedConstruction<CacheDataSourceFactory> caches =
+        mockConstruction(CacheDataSourceFactory.class)) {
+      call("prepare", load(1));
+      ArgumentCaptor<BooleanSupplier> isStarting = ArgumentCaptor.forClass(BooleanSupplier.class);
+      ArgumentCaptor<BooleanSupplier> isWaitedFor = ArgumentCaptor.forClass(BooleanSupplier.class);
+      verify(caches.constructed().get(0)).hedge(isStarting.capture(), isWaitedFor.capture());
+      BooleanSupplier starting = isStarting.getValue();
+      BooleanSupplier waited = isWaitedFor.getValue();
+
+      // A preload.
+      assertTrue(starting.getAsBoolean());
+      assertFalse(waited.getAsBoolean());
+      call("play", 1);
+      assertTrue(waited.getAsBoolean());
+      call("pause", 1);
+      assertFalse(waited.getAsBoolean());
+      call("focus", 1);
+      assertTrue(waited.getAsBoolean());
+      call("park", 1);
+      assertFalse(waited.getAsBoolean());
+      call("focus", 1);
+      pool.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND);
+      assertFalse(waited.getAsBoolean());
+
+      when(players.get(1).getPlaybackState()).thenReturn(Player.STATE_READY);
+      listener(players.get(1)).onPlaybackStateChanged(Player.STATE_READY);
+      assertFalse(starting.getAsBoolean());
+
+      // The next video: the last one's loads are no longer asked again.
+      call("prepare", load(1));
+      assertFalse(starting.getAsBoolean());
+    }
   }
 
   @Test

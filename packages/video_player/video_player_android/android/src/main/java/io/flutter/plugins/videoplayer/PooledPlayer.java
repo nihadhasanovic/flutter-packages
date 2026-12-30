@@ -86,8 +86,11 @@ final class PooledPlayer
   /** The user is on this video, which is not playing yet ({@link #focus}). Main thread. */
   private boolean isFocused;
 
-  /** The generation of the prepared video. Main thread. */
-  private long generation = -1;
+  /** The user is on this video: played or focused since its prepare, and not left. */
+  private volatile boolean isOnScreen;
+
+  /** The generation of the prepared video. Written on the main thread. */
+  private volatile long generation = -1;
 
   /**
    * The generation whose frames the renderer is producing: set on the playback thread by a
@@ -109,7 +112,7 @@ final class PooledPlayer
 
   /** The last frame's presentation time. Playback thread. */
   private long lastPresentationUs = C.TIME_UNSET;
-  private boolean isReady;
+  private volatile boolean isReady;
   private boolean isStalled;
   private boolean hasFirstFrame;
   @Nullable private String fileName;
@@ -239,6 +242,7 @@ final class PooledPlayer
     isStoppedInBackground = false;
     hasReplacedDecoder = false;
     isReady = false;
+    isOnScreen = false;
     isStalled = false;
     hasFirstFrame = false;
     preparedAtMs = SystemClock.elapsedRealtime();
@@ -269,6 +273,10 @@ final class PooledPlayer
                 options.loggerOptions,
                 options.httpHeaders)
             : null;
+    if (cache != null) {
+      // Its playlists and first segment are asked again if the user waits for them.
+      cache.hedge(() -> this.generation == generation && !isReady, () -> isOnScreen);
+    }
     trackSelections.setVideo(url, cache, bufferOptions);
     heldLoads.nextVideo();
     DataSource.Factory dataSources =
@@ -308,6 +316,7 @@ final class PooledPlayer
               + " vol=" + player.getVolume());
     }
     playRequestedNs = System.nanoTime();
+    isOnScreen = true;
     heldLoads.land();
     NetworkPriority.setLeft(player, false);
     setFocused(false);
@@ -329,6 +338,7 @@ final class PooledPlayer
     if (player.getPlayWhenReady() || isFocused) {
       leave();
     }
+    isOnScreen = false;
     setFocused(false);
     player.pause();
   }
@@ -344,6 +354,7 @@ final class PooledPlayer
    */
   void focus(boolean plays) {
     if (Vpm.isEnabled()) Vpm.log("focus id=" + fileName + " pool=" + id + " plays=" + plays);
+    isOnScreen = true;
     heldLoads.land();
     NetworkPriority.setLeft(player, false);
     setFocused(true);
@@ -407,6 +418,7 @@ final class PooledPlayer
    */
   void park() {
     leave();
+    isOnScreen = false;
     isParked = true;
     isStoppedInBackground = false;
     setFocused(false);
@@ -530,6 +542,7 @@ final class PooledPlayer
     isWarmingUp = false;
     hasDecoders = false;
     isStoppedInBackground = false;
+    isOnScreen = false;
     setFocused(false);
     player.stop();
     heldLoads.endVideo();

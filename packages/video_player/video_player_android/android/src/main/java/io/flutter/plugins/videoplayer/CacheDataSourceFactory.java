@@ -9,16 +9,23 @@ import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.TransferListener;
 import androidx.media3.datasource.cache.SimpleCache;
 import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.datasource.cache.CacheKeyFactory;
 import androidx.media3.datasource.FileDataSource;
 import androidx.media3.datasource.cache.CacheDataSink;
+import androidx.media3.datasource.okhttp.OkHttpDataSource;
 
 import org.json.JSONObject;
 
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+
+import okhttp3.ConnectionPool;
+import okhttp3.OkHttpClient;
 
 @UnstableApi
 public class CacheDataSourceFactory implements DataSource.Factory {
@@ -40,6 +47,15 @@ public class CacheDataSourceFactory implements DataSource.Factory {
     private final CustomHttpDataSource.Factory customFactory;
     private final Map<String, String> httpHeaders;
 
+    /**
+     * A silent address is given up after this for the next one, not after Media3's 8 s. The read
+     * timeout stays at 8 s: on a slow network an answer takes 3-8 s.
+     */
+    private static final int CONNECT_TIMEOUT_MS = 5000;
+
+    /** Set for a player whose slow requests are asked again ({@link HedgedDataSource}). */
+    @Nullable private BooleanSupplier isStarting, isWaitedFor;
+
     @OptIn(markerClass = UnstableApi.class)
     CacheDataSourceFactory(Context context, long maxCacheSize, long maxFileSize, String cacheDirectory, String assetUrl, VideoPlayerLoggerOptions loggerOptions, Map<String, String> httpHeaders) {
         super();
@@ -54,6 +70,7 @@ public class CacheDataSourceFactory implements DataSource.Factory {
         defaultHttpDataSourceFactory = new DefaultHttpDataSource.Factory();
         defaultHttpDataSourceFactory.setUserAgent("ExoPlayer");
         defaultHttpDataSourceFactory.setAllowCrossProtocolRedirects(true);
+        defaultHttpDataSourceFactory.setConnectTimeoutMs(CONNECT_TIMEOUT_MS);
         defaultHttpDataSourceFactory.setDefaultRequestProperties(httpHeaders);
 
         customFactory = new CustomDataSourceFactory(defaultHttpDataSourceFactory, loggerOptions);
@@ -122,6 +139,33 @@ public class CacheDataSourceFactory implements DataSource.Factory {
         defaultHttpDataSourceFactory.setDefaultRequestProperties(httpHeaders);
     }
 
+    /**
+     * Asks again for what {@code isWaitedFor} says the user waits for, while {@code isStarting}
+     * says the video cannot start yet. Both are asked on loading threads.
+     */
+    void hedge(@NonNull BooleanSupplier isStarting, @NonNull BooleanSupplier isWaitedFor) {
+        this.isStarting = isStarting;
+        this.isWaitedFor = isWaitedFor;
+    }
+
+    /** A source on a connection of its own: one from a pool may be as dead as the first. */
+    @OptIn(markerClass = UnstableApi.class)
+    private HttpDataSource newConnectionDataSource() {
+        // Made here, on a loading thread: the first client's setup is not work for the main thread.
+        OkHttpClient client =
+                new OkHttpClient.Builder()
+                        .connectTimeout(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                        .readTimeout(DefaultHttpDataSource.DEFAULT_READ_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+                        .connectionPool(new ConnectionPool(0, 1, TimeUnit.SECONDS))
+                        .build();
+        return new CustomHttpDataSource(
+                new OkHttpDataSource.Factory(client)
+                        .setUserAgent("ExoPlayer")
+                        .setDefaultRequestProperties(httpHeaders)
+                        .createDataSource(),
+                loggerOptions);
+    }
+
     /** Whether the cache holds the first byte of {@code dataSpec}. */
     boolean isCached(@NonNull DataSpec dataSpec) {
         return SimpleCacheSingleton.getInstance(context, maxCacheSize, cacheDirectory)
@@ -132,7 +176,15 @@ public class CacheDataSourceFactory implements DataSource.Factory {
     @OptIn(markerClass = UnstableApi.class)
     @Override
     public DataSource createDataSource() {
-        DataSource dataSource = new CountingDataSource(new FirstMebibyteDataSource(customFactory.createDataSource()));
+        DataSource http =
+                isStarting == null
+                        ? customFactory.createDataSource()
+                        : new HedgedDataSource(
+                                customFactory::createDataSource,
+                                this::newConnectionDataSource,
+                                isStarting,
+                                isWaitedFor);
+        DataSource dataSource = new CountingDataSource(new FirstMebibyteDataSource(http));
         TransferListener transferListener = new CustomTransferListener(
                 context, loggerOptions,
                 jsonObject -> {
@@ -144,7 +196,6 @@ public class CacheDataSourceFactory implements DataSource.Factory {
         CacheDataSource cacheDataSource = new CacheDataSource(simpleCache, dataSource,
                 new FileDataSource(), new CacheDataSink(simpleCache, maxFileSize),
                 CacheDataSource.FLAG_BLOCK_ON_CACHE | CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR, null);
-
 
         cacheDataSource.addTransferListener(transferListener);
 
