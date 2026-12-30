@@ -1,6 +1,7 @@
 package io.flutter.plugins.videoplayer;
 
 import android.content.Context;
+import android.net.Uri;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -20,6 +21,9 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource;
 
 import org.json.JSONObject;
 
+import java.io.IOException;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -196,14 +200,72 @@ public class CacheDataSourceFactory implements DataSource.Factory {
         CacheDataSource cacheDataSource = new CacheDataSource(simpleCache, dataSource,
                 new FileDataSource(), new CacheDataSink(simpleCache, maxFileSize),
                 CacheDataSource.FLAG_BLOCK_ON_CACHE | CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR, null);
+        // A playlist is a few hundred bytes: asked for again, it comes long before a preload or an
+        // abandoned player that holds it in the cache lets go.
+        CacheDataSource playlistDataSource = new CacheDataSource(simpleCache, dataSource,
+                new FileDataSource(), new CacheDataSink(simpleCache, maxFileSize),
+                CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR, null);
+        DataSource cache = new PlaylistsUnlockedDataSource(cacheDataSource, playlistDataSource);
 
-        cacheDataSource.addTransferListener(transferListener);
+        cache.addTransferListener(transferListener);
 
         // Playlists fetched ahead into memory (PlaylistMemory) are read from there.
-        return new PlaylistMemory.ServingDataSource(cacheDataSource);
+        return new PlaylistMemory.ServingDataSource(cache);
     }
 
+    /**
+     * Opens playlists with {@code playlists}, which does not wait for the cache, and everything else
+     * with {@code others}.
+     */
+    private static final class PlaylistsUnlockedDataSource implements DataSource {
+        private final DataSource others;
+        private final DataSource playlists;
+        @Nullable private DataSource current;
 
+        PlaylistsUnlockedDataSource(DataSource others, DataSource playlists) {
+            this.others = others;
+            this.playlists = playlists;
+        }
+
+        @Override
+        public void addTransferListener(@NonNull TransferListener transferListener) {
+            others.addTransferListener(transferListener);
+            playlists.addTransferListener(transferListener);
+        }
+
+        @Override
+        public long open(@NonNull DataSpec dataSpec) throws IOException {
+            String file = dataSpec.uri.getLastPathSegment();
+            current = file != null && file.endsWith(".m3u8") ? playlists : others;
+            return current.open(dataSpec);
+        }
+
+        @Override
+        public int read(@NonNull byte[] buffer, int offset, int length) throws IOException {
+            return current.read(buffer, offset, length);
+        }
+
+        @Nullable
+        @Override
+        public Uri getUri() {
+            return current == null ? null : current.getUri();
+        }
+
+        @NonNull
+        @Override
+        public Map<String, List<String>> getResponseHeaders() {
+            return current == null ? Collections.emptyMap() : current.getResponseHeaders();
+        }
+
+        @Override
+        public void close() throws IOException {
+            DataSource closing = current;
+            current = null;
+            if (closing != null) {
+                closing.close();
+            }
+        }
+    }
 }
 
 
