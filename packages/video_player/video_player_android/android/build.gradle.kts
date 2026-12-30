@@ -72,6 +72,7 @@ android {
         // -Xlint:all -Werror, so the test compile fails without jsr305.
         testImplementation("com.google.code.findbugs:jsr305:3.0.2")
         testImplementation("androidx.media3:media3-test-utils:${exoplayerVersion}")
+        testImplementation("androidx.media3:media3-test-utils-robolectric:${exoplayerVersion}")
     }
 
     testOptions {

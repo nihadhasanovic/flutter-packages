@@ -128,6 +128,9 @@ final class PooledPlayer
   /** A video without sound, or one only played muted, leaves the player without. Main thread. */
   private boolean hasSoundDecoder;
 
+  /** Stopped ({@link #stop}) since its last prepare: idle on purpose. Main thread. */
+  private boolean isStopped;
+
   /** It loads the clip that makes its decoders ahead ({@link #warmUp}). Main thread. */
   private boolean isWarmingUp;
 
@@ -238,6 +241,7 @@ final class PooledPlayer
     this.generation = generation;
     this.mixWithOthers = mixWithOthers;
     isParked = false;
+    isStopped = false;
     isWarmingUp = false;
     isStoppedInBackground = false;
     hasReplacedDecoder = false;
@@ -458,6 +462,7 @@ final class PooledPlayer
     if (Vpm.isEnabled()) Vpm.log("warm up pool=" + id);
     isWarmingUp = true;
     isParked = true;
+    isStopped = false;
     vpm.setFile("");
     // The clip's frame is none of the last video's, and no move.
     renderGeneration = -1;
@@ -544,6 +549,7 @@ final class PooledPlayer
     isStoppedInBackground = false;
     isOnScreen = false;
     setFocused(false);
+    isStopped = true;
     player.stop();
     heldLoads.endVideo();
   }
@@ -581,6 +587,10 @@ final class PooledPlayer
 
   @Override
   public void onPlaybackStateChanged(int playbackState) {
+    if (playbackState == Player.STATE_IDLE && isIdleByMistake()) {
+      player.prepare();
+      return;
+    }
     if (playbackState == Player.STATE_READY) hasDecoders = true;
     if (isWarmingUp) {
       if (playbackState == Player.STATE_READY) endWarmUp();
@@ -610,6 +620,18 @@ final class PooledPlayer
       event.put("value", false);
       events.onEvent(event);
     }
+  }
+
+  /**
+   * The last video can fail just as {@link #prepare} gives the player its next one. The player then
+   * still looks busy, so it ignores the prepare, and falls idle with the next video unloaded and no
+   * error. The state is read again: after an error handled here it is loading already.
+   */
+  private boolean isIdleByMistake() {
+    return !isStopped
+        && !isFree()
+        && player.getPlayerError() == null
+        && player.getPlaybackState() == Player.STATE_IDLE;
   }
 
   /**

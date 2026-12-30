@@ -255,6 +255,33 @@ public class FeedPlayerPoolTest {
   }
 
   @Test
+  public void anIdlePlayerPreparesAgain_onlyIfNothingStoppedItAndNothingFailed() {
+    call("prepare", load(0));
+    ExoPlayer player = players.get(0);
+    Player.Listener listener = listener(player);
+    when(player.getMediaItemCount()).thenReturn(1);
+    clearInvocations(player);
+
+    // The last video's failure left it idle.
+    listener.onPlaybackStateChanged(Player.STATE_IDLE);
+    verify(player).prepare();
+    clearInvocations(player);
+
+    // Its video failed: the app decides.
+    when(player.getPlayerError()).thenReturn(mock(androidx.media3.exoplayer.ExoPlaybackException.class));
+    listener.onPlaybackStateChanged(Player.STATE_IDLE);
+    when(player.getPlayerError()).thenReturn(null);
+    // Prepared again already, as after a hung decoder: the idle state is old news.
+    when(player.getPlaybackState()).thenReturn(Player.STATE_BUFFERING);
+    listener.onPlaybackStateChanged(Player.STATE_IDLE);
+    // Stopped in the background.
+    when(player.getPlaybackState()).thenReturn(Player.STATE_IDLE);
+    pool.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND);
+    listener.onPlaybackStateChanged(Player.STATE_IDLE);
+    verify(player, never()).prepare();
+  }
+
+  @Test
   public void allPlayersSoundPlaysInOneSession() {
     int session = pool.audioOutput.sessionId();
     assertNotEquals(C.AUDIO_SESSION_ID_UNSET, session);
