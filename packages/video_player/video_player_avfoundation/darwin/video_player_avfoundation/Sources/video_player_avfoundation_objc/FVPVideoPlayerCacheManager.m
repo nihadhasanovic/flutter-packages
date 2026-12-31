@@ -12,21 +12,17 @@
 
 @import Network;
 @import QuartzCore;
-#import <objc/message.h>
-#import <objc/runtime.h>
 #import <os/lock.h>
 #import <stdatomic.h>
 #if TARGET_OS_IOS
 #import <UIKit/UIKit.h>
 #endif
 
-#import <SJMediaCacheServer/MCSAssetContent.h>
 #import <SJMediaCacheServer/MCSAssetManager.h>
 #import <SJMediaCacheServer/MCSCacheManager.h>
 #import <SJMediaCacheServer/MCSDownload.h>
 #import <SJMediaCacheServer/MCSRootDirectory.h>
 #import <SJMediaCacheServer/MCSURL.h>
-#import <SJMediaCacheServer/MCTcpSocketServer.h>
 #import <SJMediaCacheServer/SJMediaCacheServer.h>
 
 os_log_t FVPVideoPipelineLog(void) {
@@ -57,63 +53,6 @@ static void FVPCancelPrefetchTask(id<MCSPrefetchTask> _Nullable task) {
   // A player for the same video often follows, and reads what the prefetch has written so far.
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     [task cancel];
-  });
-}
-
-/// SJMediaCacheServer 2.3.99 never closes the file it wrote a segment to: every downloaded segment
-/// kept one open until the app ended, and an app may have some thousands (4,864 on an iPhone 13).
-/// This closes it where the library closes what it read from. Neither happens while somebody still
-/// reads or writes the segment, and a download that goes on opens the file again at its end.
-static void FVPCloseWrittenSegments(void) {
-  static dispatch_once_t onceToken;
-  dispatch_once(&onceToken, ^{
-    Method closeRead = class_getInstanceMethod(MCSAssetContent.class, @selector(closeRead));
-    void (*original)(id, SEL) = (void (*)(id, SEL))method_getImplementation(closeRead);
-    method_setImplementation(closeRead, imp_implementationWithBlock(^(MCSAssetContent *content) {
-                               [content closeWrite];
-                               original(content, @selector(closeRead));
-                             }));
-  });
-}
-
-/// How long the local server may take to listen again before its restart is tried anew.
-static NSTimeInterval const FVPServerRestartTimeout = 2;
-
-/// Lets SJMediaCacheServer 2.3.99 restart its local server without holding that server's lock, and
-/// gives up on a listener that does not get ready. The library waited for it inside the lock and
-/// without a time limit, while the queue that reports it ready can wait for the same lock: the
-/// server was then gone and no video played until the app was started again. Such restarts are not
-/// rare: in 5 of 37 launches of an iPhone 13 the library's self-check failed with ENOBUFS 4 s after
-/// the start, and it replaced a server that worked.
-static void FVPRestartServerOutsideItsLock(void) {
-  static dispatch_once_t onceToken;
-  dispatch_once(&onceToken, ^{
-    SEL start = NSSelectorFromString(@"_startServerWithPort:");
-    SEL restartSoon = NSSelectorFromString(@"_setNeedsRestartServer");
-    Method restart = class_getInstanceMethod(MCTcpSocketServer.class,
-                                             NSSelectorFromString(@"_restartServer"));
-    // The library calls it inside the lock, with the old listener cancelled.
-    method_setImplementation(restart, imp_implementationWithBlock(^(MCTcpSocketServer *server) {
-      [server setValue:@NO forKey:@"mShouldRestartServer"];
-      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        dispatch_block_t giveUp = dispatch_block_create(0, ^{
-          @synchronized(server) {
-            nw_listener_t listener = [server valueForKey:@"mListener"];
-            if (listener != nil) {
-              nw_listener_cancel(listener);  // ends the wait below
-              [server setValue:nil forKey:@"mListener"];
-            }
-            ((void (*)(id, SEL))objc_msgSend)(server, restartSoon);
-          }
-        });
-        dispatch_after(
-            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(FVPServerRestartTimeout * NSEC_PER_SEC)),
-            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), giveUp);
-        // The same port, which the videos already loaded ask.
-        ((void (*)(id, SEL, uint16_t))objc_msgSend)(server, start, server.port);
-        dispatch_block_cancel(giveUp);
-      });
-    }));
   });
 }
 
@@ -516,8 +455,6 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
     dispatch_async(FVPVideoPlayerCacheManager.cacheServerStartQueue, ^{
       // The library's downloader is of the class that is asked for it first.
       [FVPDownload shared];
-      FVPCloseWrittenSegments();
-      FVPRestartServerOutsideItsLock();
       SJMediaCacheServer *server = SJMediaCacheServer.shared;
       // Listens on 127.0.0.1. The library's default, the Wi-Fi address (for AirPlay), is gone once
       // the Wi-Fi is, and every device in the same network could use the server.

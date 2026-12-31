@@ -39,7 +39,9 @@ target 'Runner' do
   end
 
   # Add your GitHub-hosted pod here
-  pod 'SJMediaCacheServer', '2.3.99', :source => 'https://github.com/tech-387/tech387-specs.git'
+  # 2.3.99 with fixes for videos that stay blurred: the cache deadlocks, the server that does not come
+  # back, and the wrong bytes after a break
+  pod 'SJMediaCacheServer', :git => 'https://github.com/nihadhasanovic/SJMediaCacheServer.git', :commit => 'a973769b1a1196d3d50e76029469118f822bc407'
 
   # Overriding SJUIKit: using GitHub mirror instead of gitee.com (avoids connection reset / clone failures)
   # GitHub mirror doesn't have tag 0.0.0.59; we use master (dependency has no version constraint)

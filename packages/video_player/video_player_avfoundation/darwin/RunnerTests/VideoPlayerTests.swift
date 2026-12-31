@@ -1084,8 +1084,8 @@ private let hlsAudioTestURI =
     #expect(app.cacheManager === backgroundTask.cacheManager)
   }
 
-  /// The library restarts its server inside the server's lock, for which a new connection waits on
-  /// the queue that reports the new listener ready.
+  /// The library restarts its server inside the server's lock. A new connection must not wait for
+  /// that lock on the queue that reports the new listener ready.
   @Test func theCacheServerListensAgainAfterARestartThatMetAConnection() async throws {
     let accepted = LineLog()
     let server = try listeningServer(accepted: accepted)
@@ -1093,7 +1093,7 @@ private let hlsAudioTestURI =
 
     restart(server) {
       connect(to: port)
-      Thread.sleep(forTimeInterval: 0.3)  // by then it waits for the lock
+      Thread.sleep(forTimeInterval: 0.3)  // by then it is there
     }
 
     try await waitUntil {
@@ -1125,9 +1125,8 @@ private let hlsAudioTestURI =
     server.stop()
   }
 
-  /// A server as the cache's, with the restart that the cache manager gives it.
+  /// A server as the cache's.
   private func listeningServer(accepted: LineLog) throws -> MCTcpSocketServer {
-    _ = try listeningCacheManager()
     let server = MCTcpSocketServer()
     server.enableAirPlaySupport = false
     server.onConnect = { connection in
@@ -1147,6 +1146,35 @@ private let hlsAudioTestURI =
       (server.value(forKey: "mListener") as? any OS_nw_listener).map(nw_listener_cancel)
       server.perform(Selector(("_restartServer")))
       objc_sync_exit(server)
+    }
+  }
+
+  /// AVPlayer asks so for what it lacks of a segment after a break.
+  @Test func aRequestForTheRestOfASegmentGetsTheRest() async throws {
+    let cacheManager = try listeningCacheManager()
+    let clip = "/clips/clip-p"
+    let origin = try StubServer(answers: [
+      "\(clip)/clip-p.m3u8": (
+        0, "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nclip-p_00001.ts\n#EXT-X-ENDLIST\n"
+      ),
+      "\(clip)/clip-p_00001.ts": (0, "segment"),
+    ])
+    let playlistURL = cacheManager.resolvedURL(
+      for: try #require(URL(string: "http://127.0.0.1:\(origin.port)\(clip)/clip-p.m3u8")))
+    let (playlist, _) = try await URLSession.shared.data(from: playlistURL)
+    let address = try #require(
+      String(decoding: playlist, as: UTF8.self).split(separator: "\n").first {
+        !$0.hasPrefix("#")
+      })
+    var request = URLRequest(
+      url: try #require(URL(string: String(address), relativeTo: playlistURL)))
+    request.setValue("bytes=3-", forHTTPHeaderField: "Range")
+
+    // Not stored yet, then stored.
+    for _ in 0..<2 {
+      let (rest, response) = try await URLSession.shared.data(for: request)
+      #expect((response as? HTTPURLResponse)?.statusCode == 206)
+      #expect(String(decoding: rest, as: UTF8.self) == "ment")
     }
   }
 
