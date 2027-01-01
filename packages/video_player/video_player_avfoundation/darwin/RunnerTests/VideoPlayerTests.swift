@@ -859,6 +859,54 @@ private let hlsAudioTestURI =
     #expect(textureRegistry.textureFrameAvailableCount == 1)
   }
 
+  // Nobody draws a video that waits off screen. The engine keeps in mind that it has a new frame.
+  @Test func aWaitingVideoAsksForOneDrawOfItsPicture() async throws {
+    let textureRegistry = TestTextureRegistry()
+    let stubDisplayLinkFactory = StubFVPDisplayLinkFactory()
+    let displayLink = stubDisplayLinkFactory.displayLink
+    let mockVideoOutput = TestPixelBufferSource()
+    let videoPlayerPlugin = try createInitializedPlugin(
+      avFactory: StubFVPAVFactory(pixelBufferSource: mockVideoOutput),
+      displayLinkFactory: stubDisplayLinkFactory,
+      textureRegistry: textureRegistry)
+    let identifiers = try videoPlayerPlugin.createTexturePlayer(
+      options: CreationOptions(uri: mp4TestURI, httpHeaders: [:]))
+    let player =
+      videoPlayerPlugin.playersByIdentifier[identifiers.playerId] as! FVPTextureBasedVideoPlayer
+
+    func refreshWithNewPicture() -> CVPixelBuffer? {
+      var bufferRef: CVPixelBuffer?
+      CVPixelBufferCreate(nil, 1, 1, kCVPixelFormatType_32BGRA, nil, &bufferRef)
+      mockVideoOutput.pixelBuffer = bufferRef
+      stubDisplayLinkFactory.fireDisplayLink?()
+      return bufferRef
+    }
+
+    // However late its picture comes.
+    stubDisplayLinkFactory.fireDisplayLink?()
+    #expect(displayLink.running)
+    let firstPicture = refreshWithNewPicture()
+    #expect(textureRegistry.textureFrameAvailableCount == 1)
+    #expect(!displayLink.running)
+
+    // Its page comes on screen.
+    #expect(player.copyPixelBuffer()?.takeRetainedValue() === firstPicture)
+
+    await asyncSeekTo(player: player, time: 1234)
+    #expect(displayLink.running)
+    let soughtPicture = refreshWithNewPicture()
+    #expect(textureRegistry.textureFrameAvailableCount == 2)
+    #expect(!displayLink.running)
+    #expect(player.copyPixelBuffer()?.takeRetainedValue() === soughtPicture)
+
+    var error: FlutterError?
+    player.playWithError(&error)
+    #expect(error == nil)
+    _ = refreshWithNewPicture()
+    #expect(textureRegistry.textureFrameAvailableCount == 3)
+    #expect(displayLink.running)
+  }
+
   @Test func videoOutputIsAddedWhenAVPlayerIsInitialized() async throws {
     let realObjectFactory = FVPDefaultAVFactory()
     let videoPlayerPlugin = try createInitializedPlugin(avFactory: realObjectFactory)

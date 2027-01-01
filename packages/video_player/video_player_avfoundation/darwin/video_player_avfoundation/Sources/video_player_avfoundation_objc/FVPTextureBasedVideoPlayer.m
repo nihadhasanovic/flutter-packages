@@ -20,10 +20,10 @@
 @property(atomic) CFTimeInterval lastDrawRequest;
 // Whether a new frame needs to be provided to the engine regardless of the current play/pause state
 // (e.g., after a seek while paused). If YES, the display link should continue to run until the next
-// frame is successfully provided.
+// frame is there and a draw was asked for.
 @property(nonatomic, assign) BOOL waitingForFrame;
 
-/// Ensures that the frame updater runs until a frame is rendered, regardless of play/pause state.
+/// Ensures that the frame updater runs until a new frame is there, regardless of play/pause state.
 - (void)expectFrame;
 @end
 
@@ -163,6 +163,11 @@
     return NO;
   }
   self.lastDrawRequest = currentTime;
+  if (!self.isPlaying) {
+    // One request is enough for a picture that doesn't change: the engine keeps it in mind until it
+    // draws the texture.
+    _displayLink.running = NO;
+  }
   return YES;
 }
 
