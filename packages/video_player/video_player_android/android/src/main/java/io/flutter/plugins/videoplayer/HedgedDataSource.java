@@ -25,7 +25,8 @@ import java.util.function.BooleanSupplier;
 /**
  * Asks a second time, over a new connection, when the video the user waits for has had no answer
  * for {@link #HEDGE_AFTER_MS}, and reads from whichever answers first. A request sent into a short
- * network gap is answered only when TCP sends it again, seconds after the network is back.
+ * network gap is answered only when TCP sends it again, seconds after the network is back. The
+ * second is sent again once it failed, never while it may still be answered.
  *
  * <p>Only until the video can start: its playlists and first segment. The transfer listeners hear
  * of the request that is read from, never of the other one.
@@ -79,14 +80,15 @@ final class HedgedDataSource extends BaseDataSource {
     synchronized (race) {
       // A source of its own for each request: the one that loses is still in use on its thread.
       race.ask(first.createDataSource(), dataSpec, /* isFirst= */ true);
-      final long askedAt = System.nanoTime();
-      boolean isAskedAgain = false;
+      long askedAt = System.nanoTime();
       try {
         while (race.winner == null && race.pending > 0) {
-          if (!isAskedAgain
+          // Only the first is out: the second was not sent yet, or could not connect.
+          if (race.pending == 1
+              && race.failure == null
               && System.nanoTime() - askedAt >= TimeUnit.MILLISECONDS.toNanos(HEDGE_AFTER_MS)
               && isWaitedFor.getAsBoolean()) {
-            isAskedAgain = true;
+            askedAt = System.nanoTime();
             if (Vpm.isEnabled()) Vpm.log("asked again file=" + dataSpec.uri.getLastPathSegment());
             race.ask(second.createDataSource(), dataSpec, /* isFirst= */ false);
           }

@@ -57,6 +57,13 @@ public class CacheDataSourceFactory implements DataSource.Factory {
      */
     private static final int CONNECT_TIMEOUT_MS = 5000;
 
+    /**
+     * The same for the second request. Android repeats a connection attempt without an answer after
+     * 1 s and the next time only 2 s later: with a new attempt every 2 s one goes out each second,
+     * and a network that is back is used within a second.
+     */
+    private static final int SECOND_CONNECT_TIMEOUT_MS = 2000;
+
     /** Set for a player whose slow requests are asked again ({@link HedgedDataSource}). */
     @Nullable private BooleanSupplier isStarting, isWaitedFor;
 
@@ -158,7 +165,7 @@ public class CacheDataSourceFactory implements DataSource.Factory {
         // Made here, on a loading thread: the first client's setup is not work for the main thread.
         OkHttpClient client =
                 new OkHttpClient.Builder()
-                        .connectTimeout(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                        .connectTimeout(SECOND_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                         .readTimeout(DefaultHttpDataSource.DEFAULT_READ_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
                         .connectionPool(new ConnectionPool(0, 1, TimeUnit.SECONDS))
                         .build();
