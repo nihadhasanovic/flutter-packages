@@ -281,8 +281,10 @@ public final class VideoPlayerPlugin: NSObject, FlutterPlugin, AVFoundationVideo
   func createTexturePlayer(options creationOptions: CreationOptions) throws -> TexturePlayerIds {
     let (item, lowStart) = try playerItem(with: creationOptions)
     let frameUpdater = FVPFrameUpdater(registry: textureRegistry)
-    let displayLink = displayLinkFactory.displayLink(with: viewProvider) {
-      frameUpdater.displayLinkFired()
+    // Weak: the updater owns the display link, so a strong capture kept both alive after the
+    // player was gone, with the CADisplayLink still registered in the main run loop.
+    let displayLink = displayLinkFactory.displayLink(with: viewProvider) { [weak frameUpdater] in
+      frameUpdater?.displayLinkFired()
     }
 
     let player = FVPTextureBasedVideoPlayer(

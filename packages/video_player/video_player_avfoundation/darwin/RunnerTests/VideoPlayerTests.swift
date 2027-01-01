@@ -723,6 +723,34 @@ private let hlsAudioTestURI =
     // No assertions needed. Lack of crash is a success.
   }
 
+  // A CADisplayLink holds its target, and so its callback. The callback must not keep the frame
+  // updater alive: the updater owns the display link, and the pair then outlived every player,
+  // one display link left in the main run loop per video ever created.
+  @Test func displayLinkIsReleasedWithItsPlayer() async throws {
+    let factory = CallbackHoldingDisplayLinkFactory()
+    weak var weakPlayer: FVPVideoPlayer? = nil
+    try autoreleasepool {
+      let videoPlayerPlugin = try createInitializedPlugin(
+        avFactory: StubFVPAVFactory(), displayLinkFactory: factory)
+      let identifiers = try videoPlayerPlugin.createTexturePlayer(
+        options: CreationOptions(uri: mp4TestURI, httpHeaders: [:]))
+      weakPlayer = videoPlayerPlugin.playersByIdentifier[identifiers.playerId]
+      #expect(factory.lastDisplayLink != nil)
+      // Disposes every player and forgets them.
+      try videoPlayerPlugin.initialize()
+    }
+
+    let checkInterval = 0.1
+    for _ in 1...Int64(10 / checkInterval) {
+      if weakPlayer == nil && factory.lastDisplayLink == nil {
+        break
+      }
+      try await Task.sleep(nanoseconds: UInt64(checkInterval * 1_000_000_000))
+    }
+    #expect(weakPlayer == nil)
+    #expect(factory.lastDisplayLink == nil)
+  }
+
   @Test func failedToLoadVideoEventShouldBeAlwaysSent() async throws {
     // Use real objects to test a real failure flow.
     let realObjectFactory = FVPDefaultAVFactory()

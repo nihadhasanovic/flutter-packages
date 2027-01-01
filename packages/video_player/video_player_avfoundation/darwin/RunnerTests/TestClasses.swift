@@ -368,6 +368,32 @@ final class StubFVPDisplayLink: NSObject, FVPDisplayLink {
   }
 }
 
+/// Holds its callback strongly, as a CADisplayLink holds its target.
+final class CallbackHoldingDisplayLink: NSObject, FVPDisplayLink {
+  let callback: () -> Void
+  var running: Bool = false
+  var duration: CFTimeInterval {
+    return 1.0 / 60.0
+  }
+
+  init(callback: @escaping () -> Void) {
+    self.callback = callback
+  }
+}
+
+final class CallbackHoldingDisplayLinkFactory: DisplayLinkFactory {
+  private(set) weak var lastDisplayLink: CallbackHoldingDisplayLink?
+
+  func displayLink(
+    with viewProvider: FVPViewProvider,
+    callback: @escaping () -> Void
+  ) -> FVPDisplayLink {
+    let displayLink = CallbackHoldingDisplayLink(callback: callback)
+    lastDisplayLink = displayLink
+    return displayLink
+  }
+}
+
 final class StubFVPDisplayLinkFactory: DisplayLinkFactory {
   let displayLink = StubFVPDisplayLink()
   var fireDisplayLink: (() -> Void)?
