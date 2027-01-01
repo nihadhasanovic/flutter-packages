@@ -1128,6 +1128,12 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
   self.videoPlayerOptions.cacheDirectory = cacheDirectory;
   self.videoPlayerOptions.maxCacheBytes = maxCacheBytes;
   self.videoPlayerOptions.maxFileBytes = maxFileBytes;
+}
+
+/// Only for a video that goes through the cache. Every other player sends a size too, the default
+/// of 1 GB, and the next check of the cache would remove stored videos for it.
+- (void)applyMaxCacheBytes {
+  NSInteger maxCacheBytes = self.videoPlayerOptions.maxCacheBytes;
   dispatch_async(FVPVideoPlayerCacheManager.cacheServerStartQueue, ^{
     SJMediaCacheServer.shared.cacheMaxDiskSize = maxCacheBytes;
   });
@@ -1139,6 +1145,9 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
   [self cancelPreloadForURL:url.absoluteString];
   NSURL *resolvedURL = url;
   BOOL cacheable = self.videoPlayerOptions.enableCache && FVPURLIsCacheableRemoteResource(url);
+  if (cacheable) {
+    [self applyMaxCacheBytes];
+  }
   if (cacheable && !atomic_load(&_cacheServerRunning)) {
     // proxyURLFromURL: would start the server on this (main) thread.
     [self startCacheServerIfNeeded];
@@ -1193,6 +1202,7 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
     completion(nil);
     return;
   }
+  [self applyMaxCacheBytes];
   if (!atomic_load(&_cacheServerRunning)) {
     // A prefetch would start the server on this (main) thread.
     [self startCacheServerIfNeeded];

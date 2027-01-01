@@ -953,6 +953,34 @@ private let hlsAudioTestURI =
     #expect(cacheManager.resolvedURL(for: url).host == "127.0.0.1")
   }
 
+  // A player without cache options sends the default size, 1 GB.
+  @Test func aPlayerWithoutTheCacheLeavesItsSize() async throws {
+    let cacheManager = VideoPlayerCacheManager()
+    let video = try #require(URL(string: hlsTestURI))
+    let file = URL(fileURLWithPath: "/video.mp4")
+    func cacheSize(enabled: Bool, gigabytes: Int64, use: () async -> Void) async -> UInt {
+      cacheManager.setEnableCache(
+        enabled, cacheDirectory: NSTemporaryDirectory(), maxCacheBytes: gigabytes << 30,
+        maxFileBytes: 0)
+      await use()
+      VideoPlayerCacheManager.cacheServerStartQueue.sync {}
+      return SJMediaCacheServer.shared().cacheMaxDiskSize >> 30
+    }
+    let playVideo = { _ = cacheManager.resolvedURL(for: video) }
+    let playFile = { _ = cacheManager.resolvedURL(for: file) }
+
+    #expect(await cacheSize(enabled: true, gigabytes: 3, use: playVideo) == 3)
+    #expect(await cacheSize(enabled: false, gigabytes: 1, use: playFile) == 3)
+    #expect(await cacheSize(enabled: false, gigabytes: 1, use: playVideo) == 3)
+    // A bundled animation can ask for the cache, which takes no files.
+    #expect(await cacheSize(enabled: true, gigabytes: 1, use: playFile) == 3)
+    // A smaller size for cached videos counts, and a preload is enough for it.
+    let size = await cacheSize(enabled: true, gigabytes: 2) {
+      _ = await preload("http://127.0.0.1:9/a.m3u8", with: cacheManager, startsLow: false)
+    }
+    #expect(size == 2)
+  }
+
   /// The requests that begin with `start` and in the time after it.
   private func requests(
     after start: (SJMediaCacheServer) async throws -> Void
