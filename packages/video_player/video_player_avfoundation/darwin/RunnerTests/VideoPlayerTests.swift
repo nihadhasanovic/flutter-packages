@@ -1475,6 +1475,38 @@ private let hlsAudioTestURI =
     #expect(begun == ["\(segment) bytes=0-6"])
   }
 
+  /// Videos had their playlists in two places, and a tile asks for both before it knows which quality
+  /// is chosen.
+  @Test func theFirstSegmentOfATileIsThatOfTheChosenQuality() async throws {
+    let cacheManager = try listeningCacheManager()
+    let clip = "/clips/clip-q"
+    func playlist(_ name: String) -> String {
+      "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\n\(name)\n#EXT-X-ENDLIST\n"
+    }
+    // The playlist of the other quality comes after the chosen one's, the master playlist last.
+    let origin = try StubServer(answers: [
+      "\(clip)/720p/clip-q_720.m3u8": (0, playlist("clip-q_720_00001.ts")),
+      "\(clip)/clip-q_720.m3u8": (0.1, playlist("clip-q_720_00001.ts")),
+      "\(clip)/clip-q.m3u8": (
+        0.2,
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n720p/clip-q_720.m3u8\n"
+          + "#EXT-X-STREAM-INF:BANDWIDTH=1000000\nclip-q_720.m3u8\n"
+      ),
+      "\(clip)/720p/clip-q_720_00001.ts": (0, "segment"),
+      "\(clip)/clip-q_720_00001.ts": (0, "segment"),
+    ])
+    let url = "http://127.0.0.1:\(origin.port)\(clip)/clip-q.m3u8"
+    _ = try await requests { _ in
+      cacheManager.preloadURL(url, segmentCount: 0, httpHeaders: [:], startsLow: false) { _ in }
+      try await Task.sleep(nanoseconds: 300_000_000)
+    }
+
+    let begun = try await requests { _ in
+      _ = cacheManager.resolvedURL(for: try #require(URL(string: url)))
+    }
+    #expect(begun == ["\(clip)/720p/clip-q_720_00001.ts bytes=0-6"])
+  }
+
   /// The CDN keeps a copy of a file for each kind of encoding asked for.
   @Test func aPreloadAsksForTheCopiesAVPlayerAsksFor() throws {
     let cacheManager = VideoPlayerCacheManager()

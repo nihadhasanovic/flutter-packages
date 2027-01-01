@@ -381,7 +381,10 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
 @property(atomic, copy) NSArray<NSString *> *qualityPlaylistPaths;
 /// The lengths of the segments of which the CDN's edge was asked for every block.
 @property(nonatomic, readonly) NSCache<NSURL *, NSNumber *> *lengthsAtEdge;
-/// The first segments of the videos whose playlists were kept, by the videos' addresses.
+/// The playlists of the chosen qualities of the videos whose playlists were kept, by the videos'
+/// addresses.
+@property(nonatomic, readonly) NSCache<NSURL *, NSURL *> *chosenPlaylists;
+/// The first segments named by the quality playlists that were kept, by the playlists' addresses.
 @property(nonatomic, readonly) NSCache<NSURL *, NSURL *> *firstSegments;
 /// The playlist of the lowest quality of each video whose own quality was chosen on a slow
 /// connection, by the video's address.
@@ -435,6 +438,8 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
     _qualityPlaylistPaths = @[ @"720p/{name}_720.m3u8", @"{name}_720.m3u8" ];
     _lengthsAtEdge = [[NSCache alloc] init];
     _lengthsAtEdge.countLimit = FVPMaxLengthsAtEdge;
+    _chosenPlaylists = [[NSCache alloc] init];
+    _chosenPlaylists.countLimit = FVPMaxLengthsAtEdge;
     _firstSegments = [[NSCache alloc] init];
     _firstSegments.countLimit = FVPMaxLengthsAtEdge;
     _lowPlaylists = [[NSCache alloc] init];
@@ -698,7 +703,7 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
         beginAhead:[self requestForURL:[self firstSegmentOfPlaylist:lowPlaylistURL]]
             length:0];
   }
-  NSURL *keptSegment = [self.firstSegments objectForKey:url];
+  NSURL *keptSegment = [self keptFirstSegmentOfVideo:url];
   if (keptSegment != nil) {
     if (!startsLow) {
       [self beginFirstSegment:keptSegment];
@@ -739,19 +744,29 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
              [FVPDownload.shared dropDownloadAheadForURL:likelyPlaylist];
            }
          }
+         if (playlistURL != nil) {
+           [weakSelf.chosenPlaylists setObject:playlistURL forKey:url];
+         }
          if (playlistURL != nil && ![likelyPlaylists containsObject:playlistURL]) {
-           [weakSelf keepQualityPlaylist:playlistURL ofVideo:url];
+           [weakSelf keepQualityPlaylist:playlistURL];
          }
        }];
   if (!begun) {
     return;
   }
   for (NSURL *likelyPlaylist in likelyPlaylists) {
-    [self keepQualityPlaylist:likelyPlaylist ofVideo:url];
+    [self keepQualityPlaylist:likelyPlaylist];
   }
 }
 
-- (void)keepQualityPlaylist:(NSURL *)playlistURL ofVideo:(NSURL *)url {
+/// The first segment of a video whose playlists were kept, in its chosen quality. Nil until both
+/// are known.
+- (nullable NSURL *)keptFirstSegmentOfVideo:(NSURL *)url {
+  NSURL *playlistURL = [self.chosenPlaylists objectForKey:url];
+  return playlistURL != nil ? [self.firstSegments objectForKey:playlistURL] : nil;
+}
+
+- (void)keepQualityPlaylist:(NSURL *)playlistURL {
   NSURL *likelySegment = [self firstSegmentOfPlaylist:playlistURL];
   __weak typeof(self) weakSelf = self;
   [FVPDownload.shared
@@ -762,7 +777,7 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
          if (strongSelf == nil || segment == nil) {
            return;
          }
-         [strongSelf.firstSegments setObject:segment forKey:url];
+         [strongSelf.firstSegments setObject:segment forKey:playlistURL];
          if (![segment isEqual:likelySegment]) {
            [strongSelf askEdgeForSegment:segment];
          }
@@ -1170,7 +1185,7 @@ static NSString *const FVPVideoNamePlaceholder = @"{name}";
 /// AVPlayer makes its first request about 30 ms after it was made, and one for a segment after two
 /// answers. If the playlists of `url` were kept, that segment is known now.
 - (void)beginFirstSegmentOfNewVideo:(NSURL *)url {
-  NSURL *segment = [self.firstSegments objectForKey:url];
+  NSURL *segment = [self keptFirstSegmentOfVideo:url];
   // On a slow connection the video may start in its lowest quality.
   if (segment == nil || [self isConnectionSlow]) {
     return;
