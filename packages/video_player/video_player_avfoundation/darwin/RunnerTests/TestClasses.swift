@@ -112,6 +112,7 @@ final class TwoRoundItem: AVPlayerItem, @unchecked Sendable {
   }
 
   override var status: AVPlayerItem.Status { .readyToPlay }
+  override var duration: CMTime { CMTime(seconds: secondRoundStart + 20, preferredTimescale: 1000) }
   override var loadedTimeRanges: [NSValue] { [NSValue(timeRange: loadedRange)] }
 
   func load(_ seconds: ClosedRange<Double>) {

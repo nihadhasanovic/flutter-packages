@@ -420,6 +420,9 @@ public final class VideoPlayerPlugin: NSObject, FlutterPlugin, AVFoundationVideo
 
   private func applyBufferOptions(_ options: BufferOptionsMessage?, to player: FVPVideoPlayer) {
     guard let options else { return }
+    if options.startsLowOnSlowConnection {
+      player.cacheManager = cacheManager
+    }
     player.configureBuffering(
       preloadForwardBufferDuration: TimeInterval(options.preferredForwardBufferDuration),
       automaticallyWaitsToMinimizeStalling: options.automaticallyWaitsToMinimizeStalling

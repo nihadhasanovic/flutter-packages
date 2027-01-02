@@ -436,6 +436,154 @@ private let hlsAudioTestURI =
     #expect(item.preferredForwardBufferDuration == 4)
   }
 
+  /// A reel of 4 s, ready and paused, that loads 1 s ahead while it is paused.
+  private func pausedReel(
+    _ uri: String = hlsTestURI, cacheManager: VideoPlayerCacheManager
+  ) async throws -> (FVPVideoPlayer, AVPlayerItem, StubEventListener) {
+    let item = AVPlayerItem(url: try #require(URL(string: uri)))
+    let player = FVPVideoPlayer(
+      playerItem: StubPlayerItem(),
+      avFactory: StubFVPAVFactory(player: ExternalPlaybackPlayer(playerItem: item)),
+      viewProvider: StubViewProvider())
+    player.cacheManager = cacheManager
+    player.configureBuffering(
+      preloadForwardBufferDuration: 1, automaticallyWaitsToMinimizeStalling: true)
+    let listener = StubEventListener()
+    await withCheckedContinuation { continuation in
+      listener.onInitialized = { continuation.resume() }
+      player.eventListener = listener
+    }
+    return (player, item, listener)
+  }
+
+  /// AVPlayer loads to an end time and no further.
+  @Test func onASlowConnectionAPausedReelEndsWhereItsPreloadDoes() async throws {
+    let cacheManager = try await cacheManager(measuring: [5_000_000, 5_000_000])
+    let (player, item, listener) = try await pausedReel(cacheManager: cacheManager)
+    #expect(item.forwardPlaybackEndTime.seconds == 1)
+
+    // It plays on past that.
+    var error: FlutterError?
+    player.playWithError(&error)
+    #expect(!item.forwardPlaybackEndTime.isValid)
+    try await waitUntil { item.currentTime().seconds > 1.3 }
+    #expect(!listener.isCompleted)
+
+    player.pauseWithError(&error)
+    #expect(abs(item.forwardPlaybackEndTime.seconds - item.currentTime().seconds - 1) < 0.1)
+
+    // Nor does it keep the end time once the connection is fast.
+    for _ in 0..<3 { cacheManager.addThroughputSample(40_000_000) }
+    player.pauseWithError(&error)
+    #expect(!item.forwardPlaybackEndTime.isValid)
+  }
+
+  // An end time delays the next start and loads more, which only a slow connection is worth.
+  @Test(arguments: [[], [5_000_000], [40_000_000, 40_000_000]])
+  func onAnyOtherConnectionAPausedReelHasNoEndTime(samples: [Double]) async throws {
+    let cacheManager = try await cacheManager(measuring: samples)
+    let (player, item, _) = try await pausedReel(cacheManager: cacheManager)
+    #expect(!item.forwardPlaybackEndTime.isValid)
+    var error: FlutterError?
+    player.playWithError(&error)
+    try await waitUntil { item.currentTime().seconds > 0.3 }
+    player.pauseWithError(&error)
+    #expect(!item.forwardPlaybackEndTime.isValid)
+    try await seek(player, to: 0)
+    #expect(!item.forwardPlaybackEndTime.isValid)
+  }
+
+  @Test func aPausedReelThatLoadsOnEndsOnceTheConnectionIsSlow() async throws {
+    let cacheManager = try await cacheManager(measuring: [5_000_000])
+    let url = try #require(URL(string: "lowstart://127.0.0.1:9/a.m3u8"))
+    let item = TwoRoundItem(asset: AVURLAsset(url: url), automaticallyLoadedAssetKeys: nil)
+    let (player, _) = try pausedLowStart(at: 0, item: item, cacheManager: cacheManager)
+    item.load(0...4)
+    #expect(!item.forwardPlaybackEndTime.isValid)
+    cacheManager.addThroughputSample(5_000_000)
+    item.load(0...4.5)
+    #expect(item.forwardPlaybackEndTime.seconds == 3)
+    withExtendedLifetime(player) {}
+  }
+
+  @Test func aPausedReelIsSoughtPastItsPreload() async throws {
+    let cacheManager = try await cacheManager(measuring: [5_000_000, 5_000_000])
+    let (player, item, _) = try await pausedReel(cacheManager: cacheManager)
+    try await seek(player, to: 3_200)
+    #expect(item.currentTime().seconds == 3.2)
+    try await seek(player, to: 1_800)
+    #expect(item.forwardPlaybackEndTime.seconds == 2.8)
+
+    // Played before the seek has ended, as a feed does.
+    try await seek(player, to: 0) {
+      var error: FlutterError?
+      player.playWithError(&error)
+    }
+    #expect(!item.forwardPlaybackEndTime.isValid)
+  }
+
+  /// Fails if the seek never ends.
+  private func seek(
+    _ player: FVPVideoPlayer, to position: Int, meanwhile: () -> Void = {}
+  ) async throws {
+    var hasEnded = false
+    player.seek(to: position) { _ in hasEnded = true }
+    meanwhile()
+    try await waitUntil { hasEnded }
+  }
+
+  /// With an end time at its own end it stood still for good.
+  @Test func aReelPausedNearItsEndPlaysToIt() async throws {
+    let cacheManager = try await cacheManager(measuring: [5_000_000, 5_000_000])
+    let (player, item, listener) = try await pausedReel(cacheManager: cacheManager)
+    try await seek(player, to: 3_200)
+    #expect(!item.forwardPlaybackEndTime.isValid)
+    try await Task.sleep(nanoseconds: 1_000_000_000)
+
+    var error: FlutterError?
+    player.playWithError(&error)
+    try await waitUntil { listener.isCompleted }
+  }
+
+  /// With an end time it went back to its start.
+  @Test func aPausedReelThatIsAFileStaysWhereItIs() async throws {
+    let cacheManager = try await cacheManager(measuring: [5_000_000, 5_000_000])
+    let (player, item, _) = try await pausedReel(mp4TestURI, cacheManager: cacheManager)
+    var error: FlutterError?
+    player.playWithError(&error)
+    try await waitUntil { item.currentTime().seconds > 1 }
+    player.pauseWithError(&error)
+    try await Task.sleep(nanoseconds: 300_000_000)
+    #expect(item.currentTime().seconds > 1)
+  }
+
+  /// The receiver's remote can play it, which the plugin hears of only afterwards.
+  @Test func aPausedReelOnAnAirPlayReceiverHasNoEndTime() async throws {
+    let cacheManager = try await cacheManager(measuring: [5_000_000, 5_000_000])
+    let (player, item, _) = try await pausedReel(cacheManager: cacheManager)
+    let avPlayer = try #require(player.player as? ExternalPlaybackPlayer)
+    avPlayer.startExternalPlayback()
+    await withCheckedContinuation { continuation in
+      DispatchQueue.main.async { continuation.resume() }
+    }
+    #expect(!item.forwardPlaybackEndTime.isValid)
+  }
+
+  // Stories, ads, chats and the live stream never start low.
+  @Test(arguments: [true, false])
+  func onlyAVideoThatMayStartLowKnowsTheConnection(startsLow: Bool) throws {
+    let plugin = try createInitializedPlugin()
+    let identifiers = try plugin.createTexturePlayer(
+      options: CreationOptions(
+        uri: hlsTestURI, httpHeaders: [:],
+        bufferOptions: BufferOptionsMessage(
+          preferredForwardBufferDuration: 3,
+          canUseNetworkResourcesForLiveStreamingWhilePaused: true,
+          automaticallyWaitsToMinimizeStalling: true, startsLowOnSlowConnection: startsLow)))
+    let player = try #require(plugin.playersByIdentifier[identifiers.playerId])
+    #expect((player.cacheManager != nil) == startsLow)
+  }
+
   @Test func stalledFeedVideoGoesOnWithTwoSeconds() async throws {
     let item = AVPlayerItem(url: try #require(URL(string: mp4TestURI)))
     let player = FVPVideoPlayer(
@@ -1961,6 +2109,42 @@ private let hlsAudioTestURI =
     let (player, avPlayer, _) = try lowStartPlayer(at: 23.5)
     await asyncSeekTo(player: player, time: 3_000)
     #expect(avPlayer.seekTime == nil)
+  }
+
+  /// A low start as Dart leaves it once it is ready, that loads 3 s ahead while it is paused.
+  private func pausedLowStart(
+    at seconds: Double, item: TwoRoundItem, cacheManager: VideoPlayerCacheManager
+  ) throws -> (FVPVideoPlayer, SetTimePlayer) {
+    let (player, avPlayer, _) = try lowStartPlayer(at: seconds, item: item)
+    player.cacheManager = cacheManager
+    var error: FlutterError?
+    player.configureBuffering(
+      preloadForwardBufferDuration: 3, automaticallyWaitsToMinimizeStalling: true)
+    player.setLooping(true, error: &error)
+    player.pauseWithError(&error)
+    return (player, avPlayer)
+  }
+
+  // It has an end time in the round that plays, except near the end of the item.
+  @Test(arguments: [(0.0, 3.0), (12.0, 15.0), (19.0, 22.0), (30.0, 33.0), (38.0, nil)])
+  func aPausedLowStartEndsWhereItsPreloadDoes(seconds: Double, end: Double?) async throws {
+    let cacheManager = try await cacheManager(measuring: [5_000_000, 5_000_000])
+    let url = try #require(URL(string: "lowstart://127.0.0.1:9/a.m3u8"))
+    let item = TwoRoundItem(asset: AVURLAsset(url: url), automaticallyLoadedAssetKeys: nil)
+    let (player, _) = try pausedLowStart(at: seconds, item: item, cacheManager: cacheManager)
+    #expect(item.forwardPlaybackEndTime.isValid == (end != nil))
+    if let end { #expect(item.forwardPlaybackEndTime.seconds == end) }
+
+    var error: FlutterError?
+    player.playWithError(&error)
+    #expect(!item.forwardPlaybackEndTime.isValid)
+
+    // One that does not repeat after all keeps the end it then gets.
+    player.setLooping(false, error: &error)
+    let itsEnd = item.forwardPlaybackEndTime
+    player.pauseWithError(&error)
+    player.playWithError(&error)
+    #expect(itsEnd.isValid && item.forwardPlaybackEndTime == itsEnd)
   }
 
   @Test func aLowStartGoesOnAsTheWholeVideoOnAnAirPlayReceiver() async throws {

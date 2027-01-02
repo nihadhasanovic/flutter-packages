@@ -77,6 +77,10 @@ NS_SWIFT_NAME(VideoPlayerCacheManager)
 
 - (void)cancelPreloadForURL:(NSString *)uri NS_SWIFT_NAME(cancelPreload(forURL:));
 
+/// Whether the estimated throughput is so low that a video starts in its lowest quality. NO while
+/// unknown.
+@property(nonatomic, readonly) BOOL isConnectionSlow;
+
 /// The estimated throughput in bits per second, 0 while unknown. Exposed for tests.
 @property(nonatomic, readonly) double estimatedBitsPerSecond;
 

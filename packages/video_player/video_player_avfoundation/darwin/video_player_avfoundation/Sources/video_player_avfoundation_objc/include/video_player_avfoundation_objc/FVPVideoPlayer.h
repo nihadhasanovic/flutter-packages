@@ -8,6 +8,7 @@
 #import "FVPAVFactory.h"
 #import "FVPLowStart.h"
 #import "FVPVideoEventListener.h"
+#import "FVPVideoPlayerCacheManager.h"
 #import "FVPViewProvider.h"
 
 #if TARGET_OS_OSX
@@ -37,6 +38,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// What serves the item's playlist, for a video that starts in its lowest quality. The playlist
 /// holds the video twice; this class reports and seeks only within the round that plays.
 @property(nonatomic, nullable) FVPLowStart *lowStart;
+/// Knows how fast the connection is. Set for the videos that may start in their lowest quality:
+/// while the connection is slow, such a video loads little while it is paused.
+@property(nonatomic, nullable) FVPVideoPlayerCacheManager *cacheManager;
 /// A block that will be called when dispose is called.
 @property(nonatomic, nullable, copy) void (^onDisposed)(void);
 

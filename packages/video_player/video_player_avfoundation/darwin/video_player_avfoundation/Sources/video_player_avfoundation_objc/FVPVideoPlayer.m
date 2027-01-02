@@ -455,6 +455,8 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
                         change:(NSDictionary *)change
                        context:(void *)context {
   if (context == timeRangeContext) {
+    // A paused video that goes on loading, when the connection has become slow.
+    [self limitLoadingWhilePaused];
     NSMutableArray<NSArray<NSNumber *> *> *values = [[NSMutableArray alloc] init];
     for (NSValue *rangeValue in [object loadedTimeRanges]) {
       CMTimeRange range = [rangeValue CMTimeRangeValue];
@@ -497,6 +499,7 @@ NS_INLINE CGFloat radiansToDegrees(CGFloat radians) {
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
       [weakSelf continueFromInternetDuringExternalPlayback];
+      [weakSelf limitLoadingWhilePaused];
     });
   }
 }
@@ -830,6 +833,38 @@ static const NSTimeInterval FVPStalledForwardBufferDuration = 2;
     item.preferredForwardBufferDuration = duration;
     os_log_debug(FVPVideoPipelineLog(), "fwdbuf sec=%.1f playing=%d", duration, _isPlaying);
   }
+  [self limitLoadingWhilePaused];
+}
+
+/// On a connection slower than the video AVPlayer loads a paused one to its end, whatever its
+/// forward buffer is. Only an end time stops it. Taking it away makes AVPlayer prepare the video
+/// anew, which then starts 0.1 s later and loads more at once, so a fast connection does without.
+///
+/// A playing video would end there and a seek past it would never finish, so this has to be called
+/// before either, and again after it.
+- (void)limitLoadingWhilePaused {
+  AVPlayerItem *item = _player.currentItem;
+  // A video in one file goes back to its start when it gets an end time. A low start that does not
+  // repeat has one of its own, see setLooping:.
+  if (_cacheManager == nil || ![item.asset isKindOfClass:[AVURLAsset class]] ||
+      ![((AVURLAsset *)item.asset).URL.pathExtension isEqualToString:@"m3u8"] ||
+      (_lowStart.videoDuration > 0 && !_isLooping)) {
+    return;
+  }
+  BOOL isLimited = CMTIME_IS_VALID(item.forwardPlaybackEndTime);
+  if (!_isInitialized || _isPlaying || _seekCount > 0 || _player.externalPlaybackActive ||
+      !_cacheManager.isConnectionSlow) {
+    if (isLimited) {
+      item.forwardPlaybackEndTime = kCMTimeInvalid;
+    }
+    return;
+  }
+  CMTime preloadDuration = CMTimeMakeWithSeconds(_preloadForwardBufferDuration, NSEC_PER_SEC);
+  CMTime endTime = CMTimeAdd(item.currentTime, preloadDuration);
+  // With an end time at its own end a video did not play on. There is little left to load there.
+  if (!isLimited && CMTimeCompare(CMTimeAdd(endTime, preloadDuration), item.duration) <= 0) {
+    item.forwardPlaybackEndTime = endTime;
+  }
 }
 
 /// Starts a video on FVPStartForwardBufferDuration and raises it once the video has played
@@ -883,12 +918,14 @@ static const NSTimeInterval FVPStalledForwardBufferDuration = 2;
   void (^completionHandler)(BOOL) = ^(BOOL completed) {
     dispatch_async(dispatch_get_main_queue(), ^{
       self->_seekCount--;
+      [self limitLoadingWhilePaused];
       if (completion) {
         completion(nil);
       }
     });
   };
   _seekCount++;
+  [self limitLoadingWhilePaused];
   if (isInSecondRoundOnly) {
     [self seekToPositionInSecondRound:targetCMTime completionHandler:completionHandler];
     return;
