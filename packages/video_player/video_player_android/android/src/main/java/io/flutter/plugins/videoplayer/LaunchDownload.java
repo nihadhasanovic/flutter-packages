@@ -101,4 +101,18 @@ final class LaunchDownload {
       if (started != null) started.ended.complete(null);
     }
   }
+
+  /** Opens the players' cache with the settings the last launch made its players with. */
+  static void openCache(@NonNull Context context) {
+    Map<String, Object> setup = FeedPlayerPool.readSetup(context);
+    if (setup == null || !Boolean.TRUE.equals(setup.get("enableCache"))) return;
+    try {
+      long maxCacheBytes = ((Number) setup.get("maxCacheBytes")).longValue();
+      SimpleCacheSingleton.getInstance(
+          context, maxCacheBytes, (String) setup.get("cacheDirectory"));
+    } catch (RuntimeException e) {
+      // Another app version may have saved the setup. The first video opens the cache.
+      Log.e(TAG, "cache not opened", e);
+    }
+  }
 }

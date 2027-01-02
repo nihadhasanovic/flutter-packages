@@ -4,9 +4,12 @@
 
 package io.flutter.plugins.videoplayer;
 
+import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
 import android.net.ConnectivityManager;
 import android.net.Uri;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.LongSparseArray;
@@ -31,6 +34,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Pattern;
 
 import io.flutter.FlutterInjector;
 import io.flutter.Log;
@@ -167,6 +171,42 @@ public class VideoPlayerPlugin implements FlutterPlugin, ActivityAware, AndroidV
     }
     launchDownload.video.thenAccept(this::takeOver);
     launchDownload = null;
+    Activity activity = binding.getActivity();
+    if (isOpenedForVideo(activity.getIntent())) {
+      Context context = activity.getApplicationContext();
+      binding.addOnSaveStateListener(
+          new ActivityPluginBinding.OnSaveInstanceStateListener() {
+            @Override
+            public void onSaveInstanceState(@NonNull Bundle state) {}
+
+            /** Called right after the attach, with null unless Android restores the screen. */
+            @Override
+            public void onRestoreInstanceState(@Nullable Bundle state) {
+              // A restored screen, started from the launcher too, comes with its first, old intent.
+              if (state == null) preloadExecutor.execute(() -> LaunchDownload.openCache(context));
+            }
+          });
+    }
+  }
+
+  /** A link to a reel, a post or a profile, of the web or of the app's own scheme. */
+  private static final Pattern VIDEO_LINK = Pattern.compile("/(reels|post|profile)/");
+
+  /**
+   * Whether the app starts to show a reel, a post or a profile: by its link, or by a tapped
+   * notification about one. Their video otherwise waits for the cache to open, half a second with a
+   * full one. Other starts are left alone: opening it meanwhile delays their first screen.
+   */
+  @VisibleForTesting
+  static boolean isOpenedForVideo(@Nullable Intent intent) {
+    // Started from the recent apps, the intent is an old one, which the app does not follow again.
+    if (intent == null || (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+      return false;
+    }
+    String link = intent.getDataString();
+    if (link != null) return VIDEO_LINK.matcher(link).find();
+    // Firebase puts the message's data into the intent.
+    return "SOCIAL".equals(intent.getStringExtra("type"));
   }
 
   @Override
