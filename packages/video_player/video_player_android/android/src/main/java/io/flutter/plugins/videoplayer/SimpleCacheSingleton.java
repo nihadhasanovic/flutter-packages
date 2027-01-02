@@ -22,6 +22,7 @@ public class SimpleCacheSingleton {
         File cacheFile = new File(context.getCacheDir(), cacheDirectory);
         Log.d("Cache", "file + " + cacheFile.getPath());
         touchMarker(cacheFile);
+        deleteOldIndex(context, cacheFile);
         simpleCache = new SimpleCache(cacheFile, evictor, new StandaloneDatabaseProvider(context));
     }
 
@@ -36,6 +37,17 @@ public class SimpleCacheSingleton {
         for (File marker : markers) {
             marker.setLastModified(System.currentTimeMillis());
         }
+    }
+
+    /**
+     * Deletes the cache's index if the cache has no marker: it was cleared, and starts again with a
+     * new marker and new tables, beside which the old ones would stay for good. Not if its folder
+     * is there but cannot be listed: without the index the cache drops every video.
+     */
+    private static void deleteOldIndex(Context context, File cacheDirectory) {
+        String[] markers = cacheDirectory.list((directory, name) -> name.endsWith(".uid"));
+        boolean isNew = markers == null ? !cacheDirectory.exists() : markers.length == 0;
+        if (isNew) context.deleteDatabase(StandaloneDatabaseProvider.DATABASE_NAME);
     }
 
     public synchronized static SimpleCacheSingleton getInstance(Context context, long maxCacheSize, String cacheDirectory) {
