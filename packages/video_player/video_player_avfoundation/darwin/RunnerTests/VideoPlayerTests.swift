@@ -604,6 +604,57 @@ private let hlsAudioTestURI =
     #expect(item.preferredForwardBufferDuration == 2)
   }
 
+  /// On a slow connection, after a network break. It did not stall, as it had never played.
+  @Test func feedVideoThatWaitsFromItsStartGoesOnWithTwoSeconds() async throws {
+    let item = ItemWithoutLoadedRanges(url: try #require(URL(string: mp4TestURI)))
+    let player = FVPVideoPlayer(
+      playerItem: StubPlayerItem(),
+      avFactory: StubFVPAVFactory(
+        player: PlayerInState(.waitingToPlayAtSpecifiedRate, playerItem: item)),
+      viewProvider: StubViewProvider())
+    player.configureBuffering(
+      preloadForwardBufferDuration: 3, automaticallyWaitsToMinimizeStalling: true)
+    await withCheckedContinuation { continuation in
+      player.eventListener = StubEventListener(onInitialized: { continuation.resume() })
+    }
+    var error: FlutterError?
+    player.playWithError(&error)
+    try await Task.sleep(nanoseconds: 2_300_000_000)
+    #expect(item.preferredForwardBufferDuration == 2)
+
+    // It has data, and loads as far ahead as every playing video.
+    item.willChangeValue(forKey: "playbackLikelyToKeepUp")
+    item.keepsUp = true
+    item.didChangeValue(forKey: "playbackLikelyToKeepUp")
+    #expect(item.preferredForwardBufferDuration == 4)
+    try await Task.sleep(nanoseconds: 2_300_000_000)
+    #expect(item.preferredForwardBufferDuration == 10)
+  }
+
+  /// One waits for something else than data, and no new data would take the 2 s back. One plays.
+  @Test(arguments: [
+    (AVPlayer.TimeControlStatus.waitingToPlayAtSpecifiedRate, true), (.playing, false),
+  ])
+  func otherFeedVideosBufferTenSecondsAfterTheStart(
+    state: AVPlayer.TimeControlStatus, keepsUp: Bool
+  ) async throws {
+    let item = ItemWithoutLoadedRanges(url: try #require(URL(string: mp4TestURI)))
+    item.keepsUp = keepsUp
+    let player = FVPVideoPlayer(
+      playerItem: StubPlayerItem(),
+      avFactory: StubFVPAVFactory(player: PlayerInState(state, playerItem: item)),
+      viewProvider: StubViewProvider())
+    player.configureBuffering(
+      preloadForwardBufferDuration: 3, automaticallyWaitsToMinimizeStalling: true)
+    await withCheckedContinuation { continuation in
+      player.eventListener = StubEventListener(onInitialized: { continuation.resume() })
+    }
+    var error: FlutterError?
+    player.playWithError(&error)
+    try await Task.sleep(nanoseconds: 2_300_000_000)
+    #expect(item.preferredForwardBufferDuration == 10)
+  }
+
   @Test func loadedFeedVideoStartsAtASetMoment() async throws {
     let item = AVPlayerItem(url: try #require(URL(string: mp4TestURI)))
     let avPlayer = TimedStartPlayer(playerItem: item)

@@ -50,6 +50,17 @@ final class TimedStartPlayer: AVPlayer, @unchecked Sendable {
   }
 }
 
+/// A player in a state of its own, whatever it is asked.
+final class PlayerInState: AVPlayer, @unchecked Sendable {
+  private let state: AVPlayer.TimeControlStatus
+  init(_ state: AVPlayer.TimeControlStatus, playerItem: AVPlayerItem) {
+    self.state = state
+    super.init()
+    replaceCurrentItem(with: playerItem)
+  }
+  override var timeControlStatus: AVPlayer.TimeControlStatus { state }
+}
+
 /// A video whose loaded ranges AVPlayer has not renewed yet.
 final class ItemWithoutLoadedRanges: AVPlayerItem, @unchecked Sendable {
   var keepsUp = false

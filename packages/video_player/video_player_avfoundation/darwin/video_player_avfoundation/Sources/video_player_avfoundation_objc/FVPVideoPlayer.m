@@ -880,6 +880,16 @@ static const NSTimeInterval FVPStalledForwardBufferDuration = 2;
                        generation != strongSelf->_startGeneration) {
                      return;
                    }
+                   AVPlayer *player = strongSelf->_player;
+                   BOOL isWaiting = player.timeControlStatus ==
+                                    AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate;
+                   if (isWaiting && !player.currentItem.isPlaybackLikelyToKeepUp) {
+                     // It still waits for its first data, and goes on with as little as a stalled
+                     // one.
+                     strongSelf->_isStalled = YES;
+                     [strongSelf applyForwardBufferForCurrentRole];
+                     return;
+                   }
                    strongSelf->_hasPlayedPastStart = YES;
                    [strongSelf applyForwardBufferForCurrentRole];
                  });
